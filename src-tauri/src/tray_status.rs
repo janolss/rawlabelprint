@@ -237,7 +237,7 @@ fn apply_icon(app: &AppHandle, state: &TrayStatusState, kind: TrayKind) -> tauri
         // tray-icon's set_icon always passes is_template=false on macOS, so the
         // black silhouette would render literally (invisible on a dark menu bar).
         #[cfg(target_os = "macos")]
-        tray.set_icon_with_as_template(Some(image), true)?;
+        tray.set_icon_templated(Some(image))?;
         #[cfg(not(target_os = "macos"))]
         tray.set_icon(Some(image))?;
     }
