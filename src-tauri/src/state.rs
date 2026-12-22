@@ -159,30 +159,24 @@ impl AppState {
         data: &[u8],
         result: Result<(), String>,
     ) {
-        let debug_logging = self.config.read().await.debug_logging;
-        if printer.connection != Connection::Virtual && !debug_logging {
-            return;
-        }
-        self.print_log.record(route, printer, data, result);
+        self.print_log
+            .record_print(&self.config, route, printer, data, result)
+            .await;
     }
 
     pub async fn resolve_printer_for_resend(
         &self,
         entry: &crate::print_log::PrintLogEntry,
     ) -> PrinterInfo {
-        let config = self.config.read().await;
-
-        if let Some(p) = &config.default_printer
-            && p.address == entry.printer_address
-        {
-            return p.clone();
-        }
-        if let Some(p) = config
-            .added_printers
-            .iter()
+        if let Some(p) = self
+            .config
+            .read()
+            .await
+            .known_printers()
+            .into_iter()
             .find(|p| p.address == entry.printer_address)
         {
-            return p.clone();
+            return p;
         }
 
         let network = entry.connection == Connection::Network;

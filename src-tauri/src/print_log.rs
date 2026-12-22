@@ -1,10 +1,11 @@
 //! In-memory ring buffer of recent print requests for Settings debug UI.
 
-use crate::config::Connection;
+use crate::config::{AppConfig, Connection, PrinterInfo};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
 
 const DEFAULT_CAPACITY: usize = 50;
 const DEFAULT_MAX_PREVIEW_BYTES: usize = 20 * 1024;
@@ -75,10 +76,27 @@ impl PrintLog {
         }
     }
 
-    pub fn record(
+    /// Records a print job when debug logging is on. Jobs for virtual printers
+    /// are always recorded, because the log is where their output can be seen.
+    pub async fn record_print(
+        &self,
+        config: &RwLock<AppConfig>,
+        route: &str,
+        printer: &PrinterInfo,
+        data: &[u8],
+        result: Result<(), String>,
+    ) {
+        let debug_logging = config.read().await.debug_logging;
+        if printer.connection != Connection::Virtual && !debug_logging {
+            return;
+        }
+        self.record(route, printer, data, result);
+    }
+
+    fn record(
         &self,
         route: impl Into<String>,
-        printer: &crate::config::PrinterInfo,
+        printer: &PrinterInfo,
         data: &[u8],
         result: Result<(), String>,
     ) {

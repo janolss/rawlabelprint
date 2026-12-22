@@ -1,6 +1,17 @@
 use super::{AppConfig, PrinterInfo, parse_ip_address};
+use std::collections::BTreeMap;
 
 impl AppConfig {
+    /// Saved printers and the default printer, one per address and sorted by
+    /// address. The default printer's entry wins over a saved copy.
+    pub fn known_printers(&self) -> Vec<PrinterInfo> {
+        let mut by_address: BTreeMap<&str, &PrinterInfo> = BTreeMap::new();
+        for printer in self.added_printers.iter().chain(&self.default_printer) {
+            by_address.insert(&printer.address, printer);
+        }
+        by_address.into_values().cloned().collect()
+    }
+
     /// Ensure default printer is always present in the saved list.
     pub fn normalize_saved_printers(&mut self) {
         if let Some(default) = self.default_printer.clone() {
@@ -200,5 +211,22 @@ mod tests {
         cfg.normalize_saved_printers();
         assert_eq!(cfg.added_printers.len(), 1);
         assert_eq!(cfg.added_printers[0].address, "10.0.0.9");
+    }
+
+    #[test]
+    fn known_printers_are_unique_sorted_and_prefer_the_default_entry() {
+        let mut cfg = AppConfig::default();
+        cfg.upsert_printer(sample_printer("10.0.0.2", "B"), false);
+        cfg.upsert_printer(sample_printer("10.0.0.1", "A"), false);
+        // A default that is newer than its saved copy, as in older config files.
+        cfg.default_printer = Some(PrinterInfo {
+            name: Some("Current".into()),
+            ..sample_printer("10.0.0.2", "B")
+        });
+
+        let known = cfg.known_printers();
+        let addresses: Vec<_> = known.iter().map(|p| p.address.as_str()).collect();
+        assert_eq!(addresses, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(known[1].name.as_deref(), Some("Current"));
     }
 }

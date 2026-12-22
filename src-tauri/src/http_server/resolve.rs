@@ -2,7 +2,6 @@ use crate::config::PrinterInfo;
 use crate::http_server::HttpSharedState;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::BTreeMap;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct BrowserDeviceRef {
@@ -22,15 +21,7 @@ pub(crate) async fn list_printers_json(state: &HttpSharedState) -> String {
 }
 
 pub(crate) async fn collect_known_printers(state: &HttpSharedState) -> Vec<PrinterInfo> {
-    let config = state.config.read().await;
-    let mut by_key: BTreeMap<String, PrinterInfo> = BTreeMap::new();
-    for p in config.added_printers.iter() {
-        by_key.insert(p.address.clone(), p.clone());
-    }
-    if let Some(p) = &config.default_printer {
-        by_key.insert(p.address.clone(), p.clone());
-    }
-    by_key.into_values().collect()
+    state.config.read().await.known_printers()
 }
 
 fn unique_name_match(printers: &[PrinterInfo], query: &str) -> Option<PrinterInfo> {
@@ -61,16 +52,7 @@ pub(crate) async fn resolve_printer(
         return config.default_printer.clone();
     }
 
-    let printers = {
-        let mut by_key: BTreeMap<String, PrinterInfo> = BTreeMap::new();
-        for p in config.added_printers.iter() {
-            by_key.insert(p.address.clone(), p.clone());
-        }
-        if let Some(p) = &config.default_printer {
-            by_key.insert(p.address.clone(), p.clone());
-        }
-        by_key.into_values().collect::<Vec<_>>()
-    };
+    let printers = config.known_printers();
 
     if let Some(p) = printers.iter().find(|p| {
         p.address.eq_ignore_ascii_case(query) || p.browser_print_uid().eq_ignore_ascii_case(query)
