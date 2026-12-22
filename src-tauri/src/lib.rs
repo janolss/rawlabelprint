@@ -17,9 +17,9 @@ mod usb_discovery;
 
 use config::{
     AppConfig, Connection, PrinterInfo, ThemePreference, import_printer_site, load_config,
-    parse_ip_address, require_listen_port, sanitize_listen_address, save_config,
+    parse_ip_address, require_listen_port, sanitize_listen_address,
 };
-use http_server::origin::{OriginPermissions, dismiss_pending, permissions_snapshot};
+use http_server::origin::{OriginPermissions, permissions_snapshot};
 use print::{PrinterInfoRow, PrinterStatus, get_printer_sgd_info, get_printer_status};
 use print_log::PrintLogSummary;
 use state::AppState;
@@ -51,7 +51,7 @@ async fn get_config(state: tauri::State<'_, Arc<AppState>>) -> Result<AppConfig,
 
 #[tauri::command]
 async fn get_http_status(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
-    Ok(state.http_status.lock().await.clone())
+    Ok(state.http_status().await)
 }
 
 #[tauri::command]
@@ -71,59 +71,41 @@ async fn save_settings(
     let listen_address = sanitize_listen_address(&listen_address);
     use tauri_plugin_autostart::ManagerExt;
     let autostart = app.autolaunch();
-    let mut cfg = state.config.write().await;
-    let previous = cfg.clone();
-    let restart_needed = previous.listen_address != listen_address || previous.port != port;
-    let theme_changed = theme != previous.theme;
-    let autostart_changed = launch_at_login != previous.launch_at_login
-        && (!launch_at_login || autostart_registration_allowed());
-
-    if autostart_changed {
-        let result = if launch_at_login {
-            autostart.enable()
-        } else {
-            autostart.disable()
-        };
-        result.map_err(|err| format!("Failed to update autostart setting: {err}"))?;
-    } else if launch_at_login && !autostart_registration_allowed() {
-        tracing::info!("Skipping autostart enable in debug/dev build");
-    }
-
-    let mut updated = previous.clone();
-    updated.listen_address = listen_address;
-    updated.port = port;
-    updated.launch_at_login = launch_at_login;
-    updated.browser_print_compatible = browser_print_compatible;
-    updated.debug_logging = debug_logging;
-    updated.allow_local_scripts = allow_local_scripts;
-    updated.theme = theme;
-    if let Err(err) = save_config(&state.app_data_dir, &updated) {
-        let rollback_result = if autostart_changed {
-            if previous.launch_at_login {
-                autostart.enable()
-            } else {
-                autostart.disable()
-            }
-        } else {
-            Ok(())
-        };
-        return match rollback_result {
-            Ok(()) => Err(err),
-            Err(rollback_err) => Err(format!(
-                "{err}; failed to restore autostart setting: {rollback_err}"
-            )),
-        };
-    }
-    *cfg = updated;
-    drop(cfg);
+    let mut theme_changed = false;
+    let updated = state
+        .update_config_with_autostart(
+            |cfg| {
+                theme_changed = theme != cfg.theme;
+                cfg.listen_address = listen_address;
+                cfg.port = port;
+                cfg.launch_at_login = launch_at_login;
+                cfg.browser_print_compatible = browser_print_compatible;
+                cfg.debug_logging = debug_logging;
+                cfg.allow_local_scripts = allow_local_scripts;
+                cfg.theme = theme;
+                Ok(())
+            },
+            |enabled| {
+                if !autostart_registration_allowed() {
+                    return Ok(enabled);
+                }
+                let previous = autostart.is_enabled().map_err(|e| e.to_string())?;
+                if previous != enabled {
+                    if enabled {
+                        autostart.enable()
+                    } else {
+                        autostart.disable()
+                    }
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(previous)
+            },
+        )
+        .await?;
     if theme_changed {
         apply_settings_window_theme(&app, theme);
     }
-    if restart_needed {
-        state.restart_http().await?;
-    }
-
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -140,13 +122,14 @@ async fn set_default_printer(
     state: tauri::State<'_, Arc<AppState>>,
     printer: PrinterInfo,
 ) -> Result<AppConfig, String> {
-    {
-        let mut cfg = state.config.write().await;
-        cfg.upsert_printer(printer, true);
-    }
-    state.persist().await?;
+    let updated = state
+        .update_config(|cfg| {
+            cfg.upsert_printer(printer, true);
+            Ok(())
+        })
+        .await?;
     tray_status::schedule_default_printer_check(&app);
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -156,13 +139,14 @@ async fn save_printer(
     printer: PrinterInfo,
     make_default: bool,
 ) -> Result<AppConfig, String> {
-    {
-        let mut cfg = state.config.write().await;
-        cfg.upsert_printer(printer, make_default);
-    }
-    state.persist().await?;
+    let updated = state
+        .update_config(|cfg| {
+            cfg.upsert_printer(printer, make_default);
+            Ok(())
+        })
+        .await?;
     tray_status::schedule_default_printer_check(&app);
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -191,13 +175,14 @@ async fn add_manual_printer(
         connection: Connection::Network,
         capture_path: None,
     };
-    {
-        let mut cfg = state.config.write().await;
-        cfg.upsert_printer(printer, make_default);
-    }
-    state.persist().await?;
+    let updated = state
+        .update_config(|cfg| {
+            cfg.upsert_printer(printer, make_default);
+            Ok(())
+        })
+        .await?;
     tray_status::schedule_default_printer_check(&app);
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -232,13 +217,14 @@ async fn add_virtual_printer(
         connection: Connection::Virtual,
         capture_path,
     };
-    {
-        let mut cfg = state.config.write().await;
-        cfg.upsert_printer(printer, make_default);
-    }
-    state.persist().await?;
+    let updated = state
+        .update_config(|cfg| {
+            cfg.upsert_printer(printer, make_default);
+            Ok(())
+        })
+        .await?;
     tray_status::schedule_default_printer_check(&app);
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -251,23 +237,23 @@ async fn update_printer(
     print_port: u16,
     capture_path: Option<String>,
 ) -> Result<AppConfig, String> {
-    {
-        let mut cfg = state.config.write().await;
-        cfg.update_printer(
-            &original_address,
-            if name.trim().is_empty() {
-                None
-            } else {
-                Some(name)
-            },
-            address,
-            print_port,
-            capture_path,
-        )?;
-    }
-    state.persist().await?;
+    let updated = state
+        .update_config(|cfg| {
+            cfg.update_printer(
+                &original_address,
+                if name.trim().is_empty() {
+                    None
+                } else {
+                    Some(name)
+                },
+                address,
+                print_port,
+                capture_path,
+            )
+        })
+        .await?;
     tray_status::schedule_default_printer_check(&app);
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -276,16 +262,12 @@ async fn import_printers_and_websites(
     state: tauri::State<'_, Arc<AppState>>,
     payload: String,
 ) -> Result<AppConfig, String> {
-    {
-        let mut cfg = state.config.write().await;
-        let mut next = cfg.clone();
-        import_printer_site(&mut next, &payload)?;
-        save_config(&state.app_data_dir, &next)?;
-        *cfg = next;
-    }
+    let updated = state
+        .update_config(|cfg| import_printer_site(cfg, &payload))
+        .await?;
     tray_status::schedule_default_printer_check(&app);
     tray_status::schedule_refresh(&app);
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -294,13 +276,14 @@ async fn remove_added_printer(
     state: tauri::State<'_, Arc<AppState>>,
     address: String,
 ) -> Result<AppConfig, String> {
-    {
-        let mut cfg = state.config.write().await;
-        cfg.remove_printer(&address);
-    }
-    state.persist().await?;
+    let updated = state
+        .update_config(|cfg| {
+            cfg.remove_printer(&address);
+            Ok(())
+        })
+        .await?;
     tray_status::schedule_default_printer_check(&app);
-    Ok(state.config.read().await.clone())
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -401,12 +384,12 @@ async fn approve_origin(
     origin: String,
 ) -> Result<OriginPermissions, String> {
     let key = AppConfig::normalize_origin(&origin).ok_or("Invalid website origin")?;
-    {
-        let mut cfg = state.config.write().await;
-        cfg.allow_origin(&key);
-    }
-    dismiss_pending(&state.http_shared(), &key).await;
-    state.persist().await?;
+    state
+        .update_config(|cfg| {
+            cfg.allow_origin(&key);
+            Ok(())
+        })
+        .await?;
     tray_status::schedule_refresh(&app);
     Ok(permissions_snapshot(&state.http_shared()).await)
 }
@@ -418,12 +401,12 @@ async fn deny_origin(
     origin: String,
 ) -> Result<OriginPermissions, String> {
     let key = AppConfig::normalize_origin(&origin).ok_or("Invalid website origin")?;
-    {
-        let mut cfg = state.config.write().await;
-        cfg.deny_origin(&key);
-    }
-    dismiss_pending(&state.http_shared(), &key).await;
-    state.persist().await?;
+    state
+        .update_config(|cfg| {
+            cfg.deny_origin(&key);
+            Ok(())
+        })
+        .await?;
     tray_status::schedule_refresh(&app);
     Ok(permissions_snapshot(&state.http_shared()).await)
 }
@@ -433,11 +416,12 @@ async fn remove_denied_origin(
     state: tauri::State<'_, Arc<AppState>>,
     origin: String,
 ) -> Result<OriginPermissions, String> {
-    {
-        let mut cfg = state.config.write().await;
-        cfg.remove_denied_origin(&origin);
-    }
-    state.persist().await?;
+    state
+        .update_config(|cfg| {
+            cfg.remove_denied_origin(&origin);
+            Ok(())
+        })
+        .await?;
     Ok(permissions_snapshot(&state.http_shared()).await)
 }
 
@@ -446,11 +430,12 @@ async fn revoke_origin(
     state: tauri::State<'_, Arc<AppState>>,
     origin: String,
 ) -> Result<OriginPermissions, String> {
-    {
-        let mut cfg = state.config.write().await;
-        cfg.revoke_origin(&origin);
-    }
-    state.persist().await?;
+    state
+        .update_config(|cfg| {
+            cfg.revoke_origin(&origin);
+            Ok(())
+        })
+        .await?;
     Ok(permissions_snapshot(&state.http_shared()).await)
 }
 
@@ -628,7 +613,7 @@ pub fn run() {
             // Start HTTP server
             let state_for_http = state.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = state_for_http.restart_http().await {
+                if let Err(e) = state_for_http.start_http().await {
                     tracing::error!("HTTP server failed to start: {e}");
                 }
             });
