@@ -698,7 +698,6 @@ pub fn run() {
             app.manage(UpdateState::new(menu.clone()));
             app.manage(tray_status);
             let tray = TrayIconBuilder::with_id(update_check::TRAY_ID)
-                .icon(tray_icon_image)
                 .menu(&menu)
                 .tooltip(&tray_tooltip)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -723,7 +722,9 @@ pub fn run() {
                 });
             // Template icons are a macOS menu-bar convention; on Linux they often render blank/grey.
             #[cfg(target_os = "macos")]
-            let tray = tray.icon_as_template(true);
+            let tray = tray.icon_templated(tray_icon_image);
+            #[cfg(not(target_os = "macos"))]
+            let tray = tray.icon(tray_icon_image);
             let _built = tray.build(app)?;
             #[cfg(target_os = "linux")]
             linux_tray::follow_color_scheme(app.handle().clone());
