@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, oneshot};
+use tokio::sync::{RwLock, Semaphore, broadcast, oneshot};
 
 /// Max HTTP request body size (simple API, /write, /convert, …).
 pub const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
@@ -62,18 +62,9 @@ impl HttpSharedState {
 }
 
 pub struct HttpServerHandle {
-    shutdown: Mutex<Option<oneshot::Sender<()>>>,
-    pub bind_addr: String,
-}
-
-impl HttpServerHandle {
-    pub async fn stop(&self) {
-        let mut guard = self.shutdown.lock().await;
-        let tx = guard.take();
-        if let Some(tx) = tx {
-            let _ = tx.send(());
-        }
-    }
+    // Replacing or dropping the handle closes the channel and starts graceful shutdown.
+    _shutdown: oneshot::Sender<()>,
+    pub bind_addr: SocketAddr,
 }
 
 pub(crate) fn build_app_router(state: HttpSharedState) -> Router {
@@ -98,11 +89,15 @@ pub(crate) fn build_app_router(state: HttpSharedState) -> Router {
         ))
 }
 
-pub async fn start_http_server(
+pub struct BoundHttpListener {
+    listener: TcpListener,
+    bind_addr: SocketAddr,
+}
+
+pub async fn bind_http_listener(
     listen_address: &str,
     port: u16,
-    state: HttpSharedState,
-) -> Result<HttpServerHandle, String> {
+) -> Result<BoundHttpListener, String> {
     let listen_address = crate::config::sanitize_listen_address(listen_address);
     let addr: SocketAddr = format!("{listen_address}:{port}")
         .parse()
@@ -111,6 +106,18 @@ pub async fn start_http_server(
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("Failed to bind HTTP {addr}: {e}"))?;
+    let bind_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    Ok(BoundHttpListener {
+        listener,
+        bind_addr,
+    })
+}
+
+pub fn start_http_server(bound: BoundHttpListener, state: HttpSharedState) -> HttpServerHandle {
+    let BoundHttpListener {
+        listener,
+        bind_addr,
+    } = bound;
 
     let app = build_app_router(state);
 
@@ -127,8 +134,8 @@ pub async fn start_http_server(
         }
     });
 
-    Ok(HttpServerHandle {
-        shutdown: Mutex::new(Some(tx)),
-        bind_addr: addr.to_string(),
-    })
+    HttpServerHandle {
+        _shutdown: tx,
+        bind_addr,
+    }
 }

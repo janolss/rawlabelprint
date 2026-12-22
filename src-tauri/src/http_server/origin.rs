@@ -140,7 +140,8 @@ async fn authorize(
         ));
     };
 
-    {
+    // Keep the permission check and queue insertion ordered with saved decisions.
+    let newly_pending = {
         let cfg = state.config.read().await;
         if cfg.is_origin_denied(origin) {
             return Err((DENIED_STATUS, denied_message(origin)));
@@ -148,9 +149,6 @@ async fn authorize(
         if cfg.is_origin_allowed(origin) {
             return Ok(());
         }
-    }
-
-    let newly_pending = {
         let mut pending = state.pending_origins.write().await;
         prune_expired_pending(&mut pending, Instant::now());
         if pending.contains_key(origin) || pending.len() >= MAX_PENDING_ORIGINS {
@@ -177,10 +175,6 @@ fn prune_expired_pending(pending: &mut crate::http_server::PendingOrigins, now: 
     pending.retain(|_, created| now.duration_since(*created) < PENDING_ORIGIN_TTL);
 }
 
-pub async fn dismiss_pending(state: &HttpSharedState, origin: &str) -> bool {
-    state.pending_origins.write().await.remove(origin).is_some()
-}
-
 /// Snapshot type used by Settings UI.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,13 +185,16 @@ pub struct OriginPermissions {
 }
 
 pub async fn permissions_snapshot(state: &HttpSharedState) -> OriginPermissions {
-    let (mut allowed, mut denied) = {
+    let (mut allowed, mut denied, pending) = {
         let cfg = state.config.read().await;
-        (cfg.allowed_origins.clone(), cfg.denied_origins.clone())
+        (
+            cfg.allowed_origins.clone(),
+            cfg.denied_origins.clone(),
+            list_pending(state).await,
+        )
     };
     allowed.sort();
     denied.sort();
-    let pending = list_pending(state).await;
     OriginPermissions {
         allowed,
         pending,

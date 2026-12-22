@@ -156,7 +156,7 @@ function savedAddressSet(): Set<string> {
 
 function updateApiUrl(): void {
   const host = els.listenAddress.value.trim() || "127.0.0.1";
-  const port = els.port.value || "9100";
+  const port = savedPortValue;
   els.apiUrl.textContent = `http://${host}:${port}/`;
   els.listenAddressDisplay.textContent = host;
 }
@@ -517,16 +517,27 @@ function applyConfig(config: AppConfig): void {
   renderOverview();
 }
 
-async function persistSettings(): Promise<AppConfig> {
-  return invoke<AppConfig>("save_settings", {
-    listenAddress: "127.0.0.1",
-    port: Number(els.port.value) || 9100,
-    launchAtLogin: els.launchAtLogin.checked,
-    browserPrintCompatible: els.browserPrintCompatible.checked,
-    debugLogging: els.debugLogging.checked,
-    allowLocalScripts: els.allowLocalScripts.checked,
-    theme: selectedTheme(),
-  });
+// Only Save & apply should submit a port that is still being edited.
+async function persistSettings(port = Number(savedPortValue)): Promise<AppConfig> {
+  // The command saves the whole form. Prevent a second submission with stale values.
+  const controls = [
+    els.port, els.saveHttpBtn, els.launchAtLogin, els.browserPrintCompatible,
+    els.debugLogging, els.allowLocalScripts, els.themeSystem, els.themeLight, els.themeDark,
+  ].filter((control) => !control.disabled);
+  for (const control of controls) control.disabled = true;
+  try {
+    return await invoke<AppConfig>("save_settings", {
+      listenAddress: "127.0.0.1",
+      port,
+      launchAtLogin: els.launchAtLogin.checked,
+      browserPrintCompatible: els.browserPrintCompatible.checked,
+      debugLogging: els.debugLogging.checked,
+      allowLocalScripts: els.allowLocalScripts.checked,
+      theme: selectedTheme(),
+    });
+  } finally {
+    for (const control of controls) control.disabled = false;
+  }
 }
 
 function renderPrintLog(entries: PrintLogEntry[]): void {
@@ -653,13 +664,16 @@ async function load(): Promise<void> {
 }
 
 els.saveHttpBtn.addEventListener("click", async () => {
+  if (!els.port.reportValidity()) return;
   els.saveHttpBtn.disabled = true;
   try {
-    currentConfig = await persistSettings();
+    currentConfig = await persistSettings(Number(els.port.value));
     applyConfig(currentConfig);
     await refreshHttpStatus();
   } catch (e) {
-    els.httpStatus.textContent = `Status: error (${e})`;
+    els.port.value = savedPortValue;
+    await refreshHttpStatus();
+    els.httpStatus.textContent = `Status: ${lastHttpStatusText}. Could not save port: ${e}`;
   } finally {
     updateSaveHttpBtn();
   }
@@ -767,30 +781,17 @@ for (const radio of [els.themeSystem, els.themeLight, els.themeDark]) {
   });
 }
 
-els.browserPrintCompatible.addEventListener("change", async () => {
-  try {
-    currentConfig = await persistSettings();
-  } catch (e) {
-    console.error(e);
-  }
-});
-
-els.debugLogging.addEventListener("change", async () => {
-  try {
-    currentConfig = await persistSettings();
-  } catch (e) {
-    console.error(e);
-  }
-});
-
-els.allowLocalScripts.addEventListener("change", async () => {
-  try {
-    currentConfig = await persistSettings();
-  } catch (e) {
-    console.error(e);
-    if (currentConfig) applyConfig(currentConfig);
-  }
-});
+for (const checkbox of [els.browserPrintCompatible, els.debugLogging, els.allowLocalScripts]) {
+  checkbox.addEventListener("change", async () => {
+    try {
+      currentConfig = await persistSettings();
+    } catch (e) {
+      console.error(e);
+      if (currentConfig) applyConfig(currentConfig);
+      alert(`Could not save setting: ${e}`);
+    }
+  });
+}
 
 els.refreshPrintLogBtn.addEventListener("click", () => {
   refreshPrintLog().catch((e) => console.error(e));
@@ -1013,10 +1014,7 @@ els.addManualBtn.addEventListener("click", async () => {
   }
 });
 
-els.port.addEventListener("input", () => {
-  updateApiUrl();
-  updateSaveHttpBtn();
-});
+els.port.addEventListener("input", updateSaveHttpBtn);
 
 document.querySelectorAll<HTMLElement>(".nav-item").forEach((item) => {
   item.addEventListener("click", () => {
