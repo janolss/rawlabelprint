@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { loadIndependently } from "./load.ts";
 import { buildOverviewHtml } from "./overview-view.ts";
 import { buildPrintLogHtml, escapeHtml } from "./print-log-view.ts";
 import {
@@ -9,6 +10,8 @@ import {
   buildPrinterInfoHtml,
   buildSavedPrintersHtml,
 } from "./saved-printers-view.ts";
+import { PrinterStatusTracker } from "./printer-status.ts";
+import { ResponseOrder } from "./response-order.ts";
 import {
   buildNoPrintersHtml,
   buildSearchErrorHtml,
@@ -85,15 +88,23 @@ let lastOriginPerms: OriginPermissions = { allowed: [], pending: [], denied: [] 
 let lastHttpStatusText = "…";
 let lastUpdateStatus: UpdateStatus | null = null;
 let updateChecking = false;
-const printerStatuses = new Map<string, UiPrinterStatus>();
-const statusCheckedAt = new Map<string, number>();
 const editingAddresses = new Set<string>();
-let statusRefreshSeq = 0;
+const httpStatusOrder = new ResponseOrder();
+const printLogOrder = new ResponseOrder();
+const originPermsOrder = new ResponseOrder();
+const updateStatusOrder = new ResponseOrder();
 let savedPortValue = "9100";
 let themePreference: ThemePreference = "system";
 let systemThemeMql: MediaQueryList | null = null;
 const STATUS_DEBOUNCE_MS = 30_000;
 const STATUS_CHECK_CONCURRENCY = 2;
+
+const printerStatuses = new PrinterStatusTracker({
+  check: checkPrinterStatus,
+  onChange: updateStatusBadgeInDom,
+  concurrency: STATUS_CHECK_CONCURRENCY,
+  debounceMs: STATUS_DEBOUNCE_MS,
+});
 
 function normalizeTheme(value: unknown): ThemePreference {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
@@ -166,14 +177,16 @@ function updateSaveHttpBtn(): void {
 }
 
 async function refreshHttpStatus(): Promise<void> {
+  const token = httpStatusOrder.begin();
+  let text: string;
   try {
-    const status = await invoke<string>("get_http_status");
-    lastHttpStatusText = status;
-    els.httpStatus.textContent = `Status: ${status}`;
+    text = await invoke<string>("get_http_status");
   } catch (e) {
-    lastHttpStatusText = `error (${e})`;
-    els.httpStatus.textContent = `Status: error (${e})`;
+    text = `error (${e})`;
   }
+  if (!httpStatusOrder.accept(token)) return;
+  lastHttpStatusText = text;
+  els.httpStatus.textContent = `Status: ${text}`;
   renderOverview();
 }
 
@@ -203,62 +216,11 @@ async function checkPrinterStatus(printer: PrinterInfo): Promise<UiPrinterStatus
 
 async function refreshPrinterStatus(address: string): Promise<void> {
   const printer = findSavedPrinter(address);
-  if (!printer) return;
-  printerStatuses.set(address, { kind: "checking" });
-  updateStatusBadgeInDom(address);
-  try {
-    const result = await checkPrinterStatus(printer);
-    printerStatuses.set(address, result);
-    statusCheckedAt.set(address, Date.now());
-  } catch (e) {
-    printerStatuses.set(address, {
-      kind: "unknown",
-      detail: String(e),
-    });
-    statusCheckedAt.set(address, Date.now());
-  }
-  updateStatusBadgeInDom(address);
+  if (printer) await printerStatuses.refresh(printer);
 }
 
 async function refreshAllPrinterStatuses(respectDebounce = false): Promise<void> {
-  const now = Date.now();
-  const printers = (currentConfig?.addedPrinters || []).filter((printer) => {
-    if (!respectDebounce) return true;
-    const checkedAt = statusCheckedAt.get(printer.address) ?? 0;
-    return now - checkedAt >= STATUS_DEBOUNCE_MS;
-  });
-  if (!printers.length) return;
-  const seq = ++statusRefreshSeq;
-  for (const p of printers) {
-    printerStatuses.set(p.address, { kind: "checking" });
-    updateStatusBadgeInDom(p.address);
-  }
-  let nextPrinter = 0;
-  const workers = Array.from(
-    { length: Math.min(STATUS_CHECK_CONCURRENCY, printers.length) },
-    async () => {
-      while (nextPrinter < printers.length) {
-        const printer = printers[nextPrinter++];
-        try {
-          const result = await checkPrinterStatus(printer);
-          if (seq !== statusRefreshSeq) return;
-          printerStatuses.set(printer.address, result);
-          statusCheckedAt.set(printer.address, Date.now());
-        } catch (e) {
-          if (seq !== statusRefreshSeq) return;
-          printerStatuses.set(printer.address, {
-            kind: "unknown",
-            detail: String(e),
-          });
-          statusCheckedAt.set(printer.address, Date.now());
-        }
-        if (seq === statusRefreshSeq) {
-          updateStatusBadgeInDom(printer.address);
-        }
-      }
-    }
-  );
-  await Promise.all(workers);
+  await printerStatuses.refreshAll(currentConfig?.addedPrinters || [], respectDebounce);
 }
 
 function bindStatusBadgeClicks(card: Element): void {
@@ -318,7 +280,10 @@ function renderOverview(): void {
 }
 
 async function refreshUpdateStatus(): Promise<void> {
-  lastUpdateStatus = await invoke<UpdateStatus>("get_update_status");
+  const token = updateStatusOrder.begin();
+  const status = await invoke<UpdateStatus>("get_update_status");
+  if (!updateStatusOrder.accept(token)) return;
+  lastUpdateStatus = status;
   renderOverview();
 }
 
@@ -326,7 +291,9 @@ async function checkForUpdates(): Promise<void> {
   updateChecking = true;
   renderOverview();
   try {
-    lastUpdateStatus = await invoke<UpdateStatus>("check_for_updates");
+    const status = await invoke<UpdateStatus>("check_for_updates");
+    updateStatusOrder.acceptCompleted();
+    lastUpdateStatus = status;
   } catch (e) {
     console.error(e);
   } finally {
@@ -339,7 +306,7 @@ function renderSaved(list: PrinterInfo[] | null | undefined): void {
   els.savedList.innerHTML = buildSavedPrintersHtml(
     list,
     defaultAddress(),
-    printerStatuses,
+    printerStatuses.all(),
     editingAddresses
   );
 
@@ -468,10 +435,7 @@ function renderSaved(list: PrinterInfo[] | null | undefined): void {
         currentConfig = await invoke<AppConfig>("remove_added_printer", {
           address: originalAddress,
         });
-        if (originalAddress) {
-          printerStatuses.delete(originalAddress);
-          editingAddresses.delete(originalAddress);
-        }
+        if (originalAddress) editingAddresses.delete(originalAddress);
         applyConfig(currentConfig);
       } catch (err) {
         btn.disabled = false;
@@ -506,6 +470,7 @@ function applyConfig(config: AppConfig): void {
   const theme = normalizeTheme(config.theme);
   setThemeRadios(theme);
   applyTheme(theme);
+  printerStatuses.retain((config.addedPrinters || []).map((p) => p.address));
   renderSaved(config.addedPrinters || []);
   syncMakeDefaultCheckboxes();
   updateApiUrl();
@@ -601,10 +566,12 @@ function renderOriginPermissions(perms: OriginPermissions): void {
 }
 
 async function refreshOriginPermissions(): Promise<void> {
+  const token = originPermsOrder.begin();
   try {
     const perms = await invoke<OriginPermissions>("get_origin_permissions");
-    renderOriginPermissions(perms);
+    if (originPermsOrder.accept(token)) renderOriginPermissions(perms);
   } catch (e) {
+    if (!originPermsOrder.accept(token)) return;
     els.originPendingList.innerHTML = "";
     els.originDeniedList.innerHTML = "";
     els.originAllowedList.innerHTML = `<div class="printer-card"><span class="badge bad">${escapeHtml(String(e))}</span></div>`;
@@ -612,10 +579,12 @@ async function refreshOriginPermissions(): Promise<void> {
 }
 
 async function refreshPrintLog(): Promise<void> {
+  const token = printLogOrder.begin();
   try {
     const entries = await invoke<PrintLogEntry[]>("get_print_log");
-    renderPrintLog(entries);
+    if (printLogOrder.accept(token)) renderPrintLog(entries);
   } catch (e) {
+    if (!printLogOrder.accept(token)) return;
     els.printLogList.innerHTML = `<div class="printer-card"><span class="badge bad">${escapeHtml(String(e))}</span></div>`;
   }
 }
@@ -651,11 +620,17 @@ function highlightPendingOrigin(origin?: string): void {
 async function load(): Promise<void> {
   const config = await invoke<AppConfig>("get_config");
   applyConfig(config);
-  await refreshHttpStatus();
-  await refreshAllPrinterStatuses();
-  await refreshPrintLog();
-  await refreshOriginPermissions();
-  await refreshUpdateStatus();
+  // Slow printers must not hold back the other sections.
+  await loadIndependently(
+    {
+      "server status": refreshHttpStatus,
+      "printer status": () => refreshAllPrinterStatuses(),
+      "print log": refreshPrintLog,
+      "website permissions": refreshOriginPermissions,
+      "update status": refreshUpdateStatus,
+    },
+    (name, e) => console.error(`Could not load ${name}:`, e)
+  );
 }
 
 els.saveHttpBtn.addEventListener("click", async () => {
@@ -820,6 +795,7 @@ async function handleOriginAction(
             ? "remove_denied_origin"
             : "revoke_origin";
     const perms = await invoke<OriginPermissions>(command, { origin });
+    originPermsOrder.acceptCompleted();
     renderOriginPermissions(perms);
   } catch (e) {
     console.error(e);
@@ -858,6 +834,7 @@ void listen("origin-pending", (event) => {
 });
 
 void listen<UpdateStatus>("update-available", (event) => {
+  updateStatusOrder.acceptCompleted();
   lastUpdateStatus = event.payload;
   renderOverview();
 });

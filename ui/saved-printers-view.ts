@@ -11,7 +11,7 @@ import type { PrinterInfo, PrinterInfoRow, UiPrinterStatus } from "./types.ts";
 
 export function statusBadgeHtml(
   address: string,
-  statuses: Map<string, UiPrinterStatus>
+  statuses: ReadonlyMap<string, UiPrinterStatus>
 ): string {
   const entry = statuses.get(address);
   const kind = entry?.kind ?? "checking";
@@ -72,7 +72,7 @@ function locationLabel(p: PrinterInfo): string {
 export function buildSavedPrintersHtml(
   list: PrinterInfo[] | null | undefined,
   defaultAddress: string | null,
-  statuses: Map<string, UiPrinterStatus>,
+  statuses: ReadonlyMap<string, UiPrinterStatus>,
   editingAddresses: Set<string> = new Set()
 ): string {
   if (!list?.length) {
