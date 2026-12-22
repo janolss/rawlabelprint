@@ -68,6 +68,9 @@ export function connectionStatusBadgeHtml(
 ): string {
   if (!status) return "";
   const detail = status.detail ? ` ${escapeHtml(status.detail)}` : "";
+  if (status.status === "busy" || status.status === "unknown") {
+    return `<div class="conn-status-line"><span class="badge neutral">${status.status === "busy" ? "Busy" : "Unknown"}</span>${detail}</div>`;
+  }
   if (status.errorMessages?.length) {
     return `<div class="conn-status-line"><span class="badge bad">Offline</span> ${escapeHtml(status.errorMessages.join(", "))}${detail ? `<div class="muted conn-status-detail">${detail}</div>` : ""}</div>`;
   }

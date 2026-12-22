@@ -194,6 +194,7 @@ pub(crate) async fn handle_write(
         Ok(session) => session,
         Err(response) => return response,
     };
+    let data = Bytes::from(data);
     let data_for_write = data.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -264,13 +265,13 @@ async fn handle_convert_inner(
         .unwrap_or("");
     let boundary = multipart_boundary(content_type)
         .ok_or_else(|| "Expected multipart/form-data for /convert".to_string())?;
-    let parts = parse_multipart_parts(body, &boundary)?;
+    let mut parts = parse_multipart_parts(body, &boundary)?;
     let json_bytes = parts
         .get("json")
         .ok_or_else(|| "Missing multipart field 'json'".to_string())?;
     let meta: ConvertMeta =
         serde_json::from_slice(json_bytes).map_err(|e| format!("Invalid JSON: {e}"))?;
-    let blob = parts.get("blob").cloned().unwrap_or_default();
+    let blob = parts.remove("blob").unwrap_or_default();
 
     // BrowserPrint convertAndSendFile uses options.action = "print".
     // If the payload is already printable raw (ZPL/EPL), write it through.
@@ -301,6 +302,7 @@ async fn handle_convert_inner(
             Ok(session) => session,
             Err(response) => return Ok(response),
         };
+        let blob = Bytes::from(blob);
         let blob_for_write = blob.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;

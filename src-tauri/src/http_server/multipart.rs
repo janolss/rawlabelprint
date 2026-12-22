@@ -65,14 +65,14 @@ pub(crate) fn multipart_boundary(content_type: &str) -> Option<String> {
 }
 
 fn parse_write_multipart(body: &[u8], boundary: &str) -> Result<ParsedWrite, String> {
-    let parts = parse_multipart_parts(body, boundary)?;
+    let mut parts = parse_multipart_parts(body, boundary)?;
     let json_bytes = parts
         .get("json")
         .ok_or_else(|| "Missing multipart field 'json'".to_string())?;
     let meta: WriteBody =
         serde_json::from_slice(json_bytes).map_err(|e| format!("Invalid JSON: {e}"))?;
 
-    let mut data = parts.get("blob").cloned().unwrap_or_default();
+    let mut data = parts.remove("blob").unwrap_or_default();
     if data.is_empty()
         && let Some(d) = meta.data
     {

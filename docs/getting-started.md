@@ -34,7 +34,7 @@ A search result is **not** available to websites until you save it.
 
 Importing a file replaces your printers and website permissions. Only import files you trust. Import clears virtual printer capture paths. To save future jobs to a file, edit the virtual printer under **Printers**, enter a local **Capture file** path and save. This choice persists across restarts.
 
-Use **Test print** on a saved printer to confirm RawLabelPrint can reach it. Status shows **Online** or **Offline**; use **↻** to recheck.
+Use **Test print** on a saved printer to confirm RawLabelPrint can reach it. The status badge shows **Online** or **Offline** after a successful check. **Busy** means all available checks are in use. **Unknown** means the app could not determine the printer status. Click the badge to recheck.
 
 ---
 

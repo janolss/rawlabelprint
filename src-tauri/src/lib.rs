@@ -20,7 +20,7 @@ use config::{
     parse_ip_address, require_listen_port, sanitize_listen_address,
 };
 use http_server::origin::{OriginPermissions, permissions_snapshot};
-use print::{PrinterInfoRow, PrinterStatus, get_printer_sgd_info, get_printer_status};
+use print::{PrinterInfoRow, PrinterStatus, get_printer_sgd_info};
 use print_log::PrintLogSummary;
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -291,17 +291,7 @@ async fn check_printer_status(
     state: tauri::State<'_, Arc<AppState>>,
     printer: PrinterInfo,
 ) -> Result<PrinterStatus, String> {
-    let permit = state
-        .device_io
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "Printer status check limit reached; retry shortly".to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
-        get_printer_status(&printer)
-    })
-    .await
-    .map_err(|e| e.to_string())
+    state.probe_status(printer).await
 }
 
 #[tauri::command]
@@ -310,10 +300,8 @@ async fn get_printer_info(
     printer: PrinterInfo,
 ) -> Result<Vec<PrinterInfoRow>, String> {
     let permit = state
-        .device_io
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "Printer info request limit reached; retry shortly".to_string())?;
+        .try_probe()
+        .ok_or("Printer info request limit reached. Retry shortly.")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         get_printer_sgd_info(&printer)

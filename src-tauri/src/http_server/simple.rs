@@ -59,7 +59,7 @@ async fn handle_get(
         return Ok(list_printers_json(state).await);
     }
 
-    do_print(state, &printer_name, &print_data).await
+    do_print(state, &printer_name, print_data).await
 }
 
 async fn handle_post(
@@ -75,13 +75,13 @@ async fn handle_post(
 
     let printer_name = parsed.printer.unwrap_or_default();
     let print_data = parsed.data.unwrap_or_default();
-    do_print(state, &printer_name, &print_data).await
+    do_print(state, &printer_name, print_data).await
 }
 
 pub(crate) async fn do_print(
     state: &HttpSharedState,
     printer_name: &str,
-    print_data: &str,
+    print_data: String,
 ) -> Result<String, (StatusCode, String)> {
     if print_data.is_empty() {
         return Err((
@@ -104,10 +104,12 @@ pub(crate) async fn do_print(
         )
     })?;
     let printer_for_send = printer.clone();
-    let payload = print_data.to_string();
-    let result = tokio::task::spawn_blocking(move || {
+    let (result, print_data) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        send_raw_to_printer(&printer_for_send, &payload)
+        (
+            send_raw_to_printer(&printer_for_send, &print_data),
+            print_data,
+        )
     })
     .await
     .map_err(|e| {
@@ -169,7 +171,7 @@ mod tests {
 
         let state = state_with_printer(lan_printer("127.0.0.1", addr.port()), true).await;
         let zpl = "^XA^FDHttpLog^FS^XZ";
-        let body = do_print(&state, "", zpl).await.expect("print ok");
+        let body = do_print(&state, "", zpl.into()).await.expect("print ok");
         assert!(body.contains("LanPrinter"));
 
         let received = accept.await.expect("join");
@@ -186,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn do_print_records_failure_in_print_log() {
         let state = state_with_printer(lan_printer("127.0.0.1", 1), true).await;
-        let err = do_print(&state, "", "^XA^XZ").await.unwrap_err();
+        let err = do_print(&state, "", "^XA^XZ".into()).await.unwrap_err();
         assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
 
         let entries = state.print_log.list();
@@ -202,7 +204,9 @@ mod tests {
         let accept = tokio::spawn(accept_one_payload(listener));
 
         let state = state_with_printer(lan_printer("127.0.0.1", addr.port()), false).await;
-        do_print(&state, "", "^XA^XZ").await.expect("print ok");
+        do_print(&state, "", "^XA^XZ".into())
+            .await
+            .expect("print ok");
         let _ = accept.await;
         assert!(state.print_log.list().is_empty());
     }
@@ -210,7 +214,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_printer_keeps_message_and_adds_device_not_found_code() {
         let state = state_with_printer(lan_printer("127.0.0.1", 9100), true).await;
-        let err = do_print(&state, "missing", "^XA^XZ").await.unwrap_err();
+        let err = do_print(&state, "missing", "^XA^XZ".into())
+            .await
+            .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         let body: serde_json::Value = serde_json::from_str(&err.1).unwrap();
         assert_eq!(body["error"], "PRINTER NOT FOUND");
@@ -220,7 +226,7 @@ mod tests {
     #[tokio::test]
     async fn unreachable_printer_keeps_message_and_adds_code() {
         let state = state_with_printer(lan_printer("127.0.0.1", 1), true).await;
-        let err = do_print(&state, "", "^XA^XZ").await.unwrap_err();
+        let err = do_print(&state, "", "^XA^XZ".into()).await.unwrap_err();
         assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
         let body: serde_json::Value = serde_json::from_str(&err.1).unwrap();
         assert_eq!(body["error"], "Could not reach the printer");
@@ -267,7 +273,7 @@ mod tests {
         };
         let state = state_with_printer(printer, false).await;
         let zpl = "^XA^FDVirtual^FS^XZ";
-        do_print(&state, "", zpl).await.expect("print ok");
+        do_print(&state, "", zpl.into()).await.expect("print ok");
         assert_eq!(state.print_log.list().len(), 1);
         assert!(state.print_log.list()[0].ok);
         assert_eq!(std::fs::read(&capture).unwrap(), zpl.as_bytes());

@@ -22,6 +22,9 @@ export function statusBadgeHtml(
   if (kind === "offline") {
     return `<span class="badge bad status-badge" data-status-address="${escapeHtml(address)}" role="button" tabindex="0" title="${detail || "Click to recheck"}">Offline</span>`;
   }
+  if (kind === "busy" || kind === "unknown") {
+    return `<span class="badge neutral status-badge" data-status-address="${escapeHtml(address)}" role="button" tabindex="0" title="${detail || "Click to recheck"}">${kind === "busy" ? "Busy" : "Unknown"}</span>`;
+  }
   return `<span class="badge neutral status-badge" data-status-address="${escapeHtml(address)}" role="button" tabindex="0" title="Checking…">…</span>`;
 }
 
@@ -41,8 +44,8 @@ export function applyStatusBadgeDom(
     el.title = entry?.detail || "Click to recheck";
   } else {
     el.classList.add("neutral");
-    el.textContent = "…";
-    el.title = "Checking…";
+    el.textContent = kind === "busy" ? "Busy" : kind === "unknown" ? "Unknown" : "…";
+    el.title = kind === "checking" ? "Checking…" : entry?.detail || "Click to recheck";
   }
 }
 
