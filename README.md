@@ -65,7 +65,11 @@ Approve each HTTP or HTTPS origin under **Allowed websites**. Use the scheme, ho
 
 Requests with a malformed, repeated or `null` origin are rejected even when local scripts are enabled. A browser request that omits `Origin` is rejected. Clients that send neither `Origin` nor browser `Sec-Fetch-*` headers (for example curl) are blocked unless **Allow local scripts** is enabled in Settings. The app retains up to 128 denied websites, dropping the oldest denial when the list is full. The origin gate applies to all HTTP endpoints, including `/config`.
 
-`sendUrl` loads `http://` resources. Loopback, link-local, and multicast addresses are rejected. Private LAN addresses are allowed.
+`sendUrl` loads `http://` resources. Loopback, link-local, and multicast addresses are rejected. Private LAN addresses are allowed. The 10-second fetch limit includes waiting for a download slot, DNS resolution and the HTTP transfer.
+
+HTTP printer operations share four slots with status and printer information checks. Checks can use at most two slots together, leaving at least two available for HTTP operations when only checks are running. A check that cannot acquire a slot reports **Busy**.
+
+BrowserPrint reads stop after 2 seconds or 64 KiB per reply, whichever comes first. Before a new query, the app allows up to 100 ms and 64 KiB to discard stale data.
 
 For valid website origins, CORS responses include the origin in `Access-Control-Allow-Origin` and set `Vary: Origin`, including on permission denials. Preflight requests do not queue approval prompts.
 

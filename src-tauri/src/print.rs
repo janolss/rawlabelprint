@@ -13,7 +13,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 /// Max wait for answers to status/info/config/SGD queries (Zebra client waits for ETX).
-const QUERY_READ_DEADLINE: Duration = Duration::from_secs(2);
+const REPLY_BUDGET: Duration = Duration::from_secs(2);
+const DRAIN_BUDGET: Duration = Duration::from_millis(100);
+const MAX_REPLY_BYTES: usize = 64 * 1024;
 const ETX: u8 = 0x03;
 const SESSION_IDLE: Duration = Duration::from_secs(30);
 const MAX_DEVICE_SESSIONS: usize = 64;
@@ -241,12 +243,16 @@ impl PrinterSession {
         let query = query_reply_frames(data);
         let mut stream = if let Some(mut session) = slot.take() {
             if query.is_some() {
-                drain_pending(&mut session.stream);
+                drain_pending(&mut session.stream)?;
             }
             session.stream
         } else {
             connect_printer(&self.printer)?
         };
+        // Serial ports share one timeout between reads and writes.
+        if self.printer.is_usb() {
+            stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        }
         write_payload(&mut stream, data)?;
         *slot = Some(DeviceSession {
             stream,
@@ -271,11 +277,8 @@ impl PrinterSession {
                 awaiting_reply: false,
             },
         };
-        let buf = if session.awaiting_reply {
-            read_query_reply(&mut session.stream, session.expected_etx)
-        } else {
-            read_idle(&mut session.stream)
-        };
+        let query = session.awaiting_reply.then_some(session.expected_etx);
+        let buf = read_reply(&mut session.stream, query, REPLY_BUDGET);
         session.awaiting_reply = false;
         session.expected_etx = 0;
         session.last_used = Instant::now();
@@ -284,62 +287,62 @@ impl PrinterSession {
     }
 }
 
-/// Discards stale bytes so a query reply is not mixed with earlier output.
-fn drain_pending(stream: &mut PrinterStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+/// Refuse to send a new query if the previous output never goes quiet.
+fn drain_pending(stream: &mut PrinterStream) -> Result<(), String> {
+    let deadline = Instant::now() + DRAIN_BUDGET;
+    let mut remaining = MAX_REPLY_BYTES;
     let mut chunk = [0u8; 1024];
-    while let Ok(n) = stream.read(&mut chunk) {
-        if n == 0 {
+    while remaining > 0 {
+        let time_left = deadline.saturating_duration_since(Instant::now());
+        if time_left.is_zero() {
             break;
         }
+        stream.set_read_timeout(Some(time_left.min(Duration::from_millis(10))))?;
+        let limit = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..limit]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => remaining -= n,
+            Err(e) if is_timeout(&e) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
     }
+    Err("Printer output did not become idle before the next query".into())
 }
 
 fn is_timeout(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut
 }
 
-/// Reads whatever is available until the printer is quiet for `READ_TIMEOUT`.
-fn read_idle(stream: &mut PrinterStream) -> Vec<u8> {
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+/// Plain reads stop on the first quiet interval. Queries wait for the first byte
+/// and any required ETX frames, all within the same time and size limits.
+fn read_reply(stream: &mut PrinterStream, query: Option<usize>, budget: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + budget;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 65536 {
-                    break;
-                }
-            }
-            Err(_) => break,
+    let mut frames = 0;
+    while buf.len() < MAX_REPLY_BYTES {
+        let time_left = deadline.saturating_duration_since(Instant::now());
+        if time_left.is_zero()
+            || stream
+                .set_read_timeout(Some(time_left.min(READ_TIMEOUT)))
+                .is_err()
+        {
+            break;
         }
-    }
-    buf
-}
-
-/// Reads a query reply: waits up to `QUERY_READ_DEADLINE` for the first byte, then until
-/// `expected_etx` ETX frames arrived (or, when 0, until the printer goes quiet).
-fn read_query_reply(stream: &mut PrinterStream, expected_etx: usize) -> Vec<u8> {
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let deadline = Instant::now() + QUERY_READ_DEADLINE;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while Instant::now() < deadline {
-        match stream.read(&mut chunk) {
+        let limit = (MAX_REPLY_BYTES - buf.len()).min(chunk.len());
+        match stream.read(&mut chunk[..limit]) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 65536 {
-                    break;
-                }
-                if expected_etx > 0 && buf.iter().filter(|b| **b == ETX).count() >= expected_etx {
-                    break;
+                if let Some(expected) = query.filter(|&count| count > 0) {
+                    frames += chunk[..n].iter().filter(|&&b| b == ETX).count();
+                    if frames >= expected {
+                        break;
+                    }
                 }
             }
             Err(e) if is_timeout(&e) => {
-                if !buf.is_empty() && expected_etx == 0 {
+                if query.is_none() || (query == Some(0) && !buf.is_empty()) {
                     break;
                 }
             }
@@ -486,15 +489,14 @@ pub fn get_printer_sgd_info(printer: &PrinterInfo) -> Result<Vec<PrinterInfoRow>
         return Err("Virtual printers have no SGD info".into());
     }
     let mut stream = connect_printer(printer)?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    drain_pending(&mut stream);
+    drain_pending(&mut stream)?;
 
     let mut rows = Vec::with_capacity(SGD_INFO_KEYS.len());
     for key in SGD_INFO_KEYS {
         let cmd = format!("! U1 getvar \"{key}\"\r\n");
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
         write_payload(&mut stream, cmd.as_bytes())?;
-        let raw = read_query_reply(&mut stream, 0);
+        let raw = read_reply(&mut stream, Some(0), REPLY_BUDGET);
         let value = clean_sgd_value(&raw);
         if value.is_empty() || value == "?" {
             continue;
@@ -1214,6 +1216,53 @@ mod tests {
             thread::sleep(Duration::from_millis(300));
         });
         (port, handle)
+    }
+
+    fn connected_pair() -> (PrinterStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (PrinterStream::Tcp(client), server)
+    }
+
+    #[test]
+    fn idle_read_stops_even_when_bytes_keep_arriving() {
+        let (mut client, mut server) = connected_pair();
+        server.write_all(b"x").unwrap();
+        let writer = thread::spawn(move || {
+            for _ in 0..100 {
+                if server.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        let data = read_reply(&mut client, None, Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        drop(client);
+        writer.join().unwrap();
+        assert!(!data.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "read took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn reply_and_drain_enforce_byte_limits() {
+        let (mut client, mut server) = connected_pair();
+        let writer = thread::spawn(move || {
+            server
+                .write_all(&vec![b'x'; MAX_REPLY_BYTES * 2 + 1])
+                .unwrap();
+        });
+        assert_eq!(
+            read_reply(&mut client, Some(1), REPLY_BUDGET).len(),
+            MAX_REPLY_BYTES
+        );
+        assert!(drain_pending(&mut client).is_err());
+        writer.join().unwrap();
     }
 
     #[test]

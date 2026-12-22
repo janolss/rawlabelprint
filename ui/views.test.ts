@@ -222,6 +222,24 @@ test("connectionStatusBadgeHtml online and offline", () => {
   );
 });
 
+test("busy and unknown checks do not mark a printer offline", () => {
+  for (const kind of ["busy", "unknown"] as const) {
+    const entry = { kind, detail: "Try again" };
+    const saved = statusBadgeHtml(sample.address, new Map([[sample.address, entry]]));
+    const overview = buildOverviewHtml({
+      httpStatus: "listening", defaultPrinter: sample, defaultStatus: entry,
+      perms: { allowed: [], pending: [], denied: [] }, lastLog: null,
+    });
+    const search = connectionStatusBadgeHtml({
+      status: kind, printPort: 9100, configPort: 80, errorMessages: [], warningMessages: [],
+    });
+    for (const html of [saved, overview, search]) {
+      assert.match(html, kind === "busy" ? />Busy</ : />Unknown</);
+      assert.doesNotMatch(html, /offline/i);
+    }
+  }
+});
+
 test("buildOverviewHtml warns when default is offline", () => {
   const html = buildOverviewHtml({
     httpStatus: "listening on 127.0.0.1:9100",

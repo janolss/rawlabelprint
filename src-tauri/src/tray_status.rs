@@ -1,7 +1,6 @@
 //! Aggregate tray attention/error signals, icon, tooltip, menu rows, and notifications.
 
 use crate::http_server::origin::list_pending;
-use crate::print::get_printer_status;
 use crate::state::AppState;
 use crate::tray_icon::{self, PlatformStyle, TrayKind};
 use crate::update_check::{TRAY_ID, UpdateState};
@@ -407,16 +406,8 @@ async fn poll_default_printer_once(app: &AppHandle) {
         return;
     };
     let name = Some(printer.display_name());
-    let permit = match state.device_io.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let status = match tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
-        get_printer_status(&printer)
-    })
-    .await
-    {
+    let status = match state.probe_status(printer).await {
+        Ok(s) if s.status == "busy" => return,
         Ok(s) => s,
         Err(err) => {
             tracing::warn!("Default printer status task failed: {err}");

@@ -57,6 +57,9 @@ function statusBadge(status: UiPrinterStatus | undefined): string {
     const detail = status?.detail ? escapeHtml(status.detail) : "";
     return `<span class="badge bad" title="${detail}">Offline</span>`;
   }
+  if (kind === "busy" || kind === "unknown") {
+    return `<span class="badge neutral">${kind === "busy" ? "Busy" : "Unknown"}</span>`;
+  }
   return `<span class="badge neutral">…</span>`;
 }
 

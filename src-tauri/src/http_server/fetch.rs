@@ -8,7 +8,6 @@ use tokio::sync::Semaphore;
 
 struct HttpTarget {
     host: String,
-    port: u16,
     path: String,
     addr: SocketAddr,
 }
@@ -21,8 +20,13 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 static FETCH_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_FETCHES);
 
 pub(crate) async fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let target = parse_and_check_url(url).await?;
-    fetch_target_with_limits(&target, MAX_RESPONSE_BYTES, FETCH_TIMEOUT, &FETCH_SLOTS).await
+    fetch_target_with_limits(
+        parse_and_check_url(url),
+        MAX_RESPONSE_BYTES,
+        FETCH_TIMEOUT,
+        &FETCH_SLOTS,
+    )
+    .await
 }
 
 fn reject_control_chars(value: &str) -> Result<(), String> {
@@ -101,37 +105,25 @@ async fn parse_and_check_url(url: &str) -> Result<HttpTarget, String> {
     }
     Ok(HttpTarget {
         host,
-        port,
         path,
         addr: addrs[0],
     })
 }
 
+// Waiting for capacity, resolving the host and reading the response share one deadline.
 async fn fetch_target_with_limits(
-    target: &HttpTarget,
+    resolve: impl Future<Output = Result<HttpTarget, String>>,
     max_response_bytes: usize,
     timeout: Duration,
     slots: &Semaphore,
 ) -> Result<Vec<u8>, String> {
-    let target = HttpTarget {
-        host: target.host.clone(),
-        port: target.port,
-        path: target.path.clone(),
-        addr: target.addr,
-    };
     tokio::time::timeout(timeout, async move {
         let _permit = slots
             .acquire()
             .await
             .map_err(|e| format!("URL fetch unavailable: {e}"))?;
-        // Bind the awaited result so its temporary is dropped at the statement
-        // boundary (Rust 2024 tail-expr drop order), while `_permit` stays held
-        // until the closure returns.
-        #[allow(clippy::let_and_return)]
-        {
-            let result = fetch_url_bytes_inner(&target, max_response_bytes).await;
-            result
-        }
+        let target = resolve.await?;
+        fetch_url_bytes_inner(&target, max_response_bytes).await
     })
     .await
     .map_err(|_| "URL fetch timed out".to_string())?
@@ -253,6 +245,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolution_waits_for_capacity_and_releases_it_on_timeout() {
+        let slots = Semaphore::new(1);
+        let budget = Duration::from_millis(30);
+        let held = slots.acquire().await.unwrap();
+        let never_start = async { panic!("resolved before acquiring a slot") };
+        let err = fetch_target_with_limits(never_start, 8, budget, &slots)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "URL fetch timed out");
+        drop(held);
+
+        let slow_lookup = async {
+            assert_eq!(slots.available_permits(), 0);
+            std::future::pending().await
+        };
+        let start = tokio::time::Instant::now();
+        let err = fetch_target_with_limits(slow_lookup, 8, budget, &slots)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "URL fetch timed out");
+        assert!(start.elapsed() < budget + Duration::from_millis(500));
+        assert!(slots.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
     async fn times_out_slow_response() {
         let (url, server) = response_server(
             b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
@@ -274,13 +291,14 @@ mod tests {
         let addr = format!("{host}:{port}")
             .parse()
             .map_err(|e| format!("{e}"))?;
-        let target = HttpTarget {
-            host,
-            port,
-            path,
-            addr,
-        };
-        fetch_target_with_limits(&target, max_bytes, timeout, &Semaphore::const_new(1)).await
+        let target = HttpTarget { host, path, addr };
+        fetch_target_with_limits(
+            std::future::ready(Ok(target)),
+            max_bytes,
+            timeout,
+            &Semaphore::const_new(1),
+        )
+        .await
     }
 
     #[test]

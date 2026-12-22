@@ -3,11 +3,14 @@ use crate::http_server::{
     HttpServerHandle, HttpSharedState, MAX_CONCURRENT_DEVICE_IO, PendingOrigins,
     bind_http_listener, start_http_server,
 };
-use crate::print::DeviceSessionPool;
+use crate::print::{DeviceSessionPool, PrinterStatus, get_printer_status};
 use crate::print_log::PrintLog;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
+
+// Probes share the overall device limit but must leave room for print requests.
+const MAX_CONCURRENT_PROBES: usize = 2;
 
 pub struct AppState {
     pub app_data_dir: PathBuf,
@@ -17,6 +20,7 @@ pub struct AppState {
     pub pending_origins: Arc<RwLock<PendingOrigins>>,
     pub pending_tx: broadcast::Sender<String>,
     pub device_io: Arc<Semaphore>,
+    probes: Arc<Semaphore>,
     http: Mutex<Result<HttpServerHandle, String>>,
 }
 
@@ -31,8 +35,34 @@ impl AppState {
             pending_origins: Arc::new(RwLock::new(PendingOrigins::new())),
             pending_tx,
             device_io: Arc::new(Semaphore::new(MAX_CONCURRENT_DEVICE_IO)),
+            probes: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
             http: Mutex::new(Err("stopped".into())),
         }
+    }
+
+    pub fn try_probe(&self) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let probe = self.probes.clone().try_acquire_owned().ok()?;
+        let device = self.device_io.clone().try_acquire_owned().ok()?;
+        Some((probe, device))
+    }
+
+    pub async fn probe_status(&self, printer: PrinterInfo) -> Result<PrinterStatus, String> {
+        let Some(permit) = self.try_probe() else {
+            return Ok(PrinterStatus {
+                print_port: printer.print_port,
+                config_port: printer.config_port,
+                status: "busy".into(),
+                error_messages: vec![],
+                warning_messages: vec![],
+                detail: Some("Status checks are busy. Click to retry.".into()),
+            });
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            get_printer_status(&printer)
+        })
+        .await
+        .map_err(|e| e.to_string())
     }
 
     pub fn http_shared(&self) -> HttpSharedState {
@@ -185,14 +215,17 @@ impl AppState {
 
         let printer = self.resolve_printer_for_resend(&entry).await;
         let logged = printer.clone();
-        let data = entry.data.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::print::send_raw_bytes_to_printer(&printer, &data)
+        let data = entry.data;
+        let (result, data) = tokio::task::spawn_blocking(move || {
+            (
+                crate::print::send_raw_bytes_to_printer(&printer, &data),
+                data,
+            )
         })
         .await
         .map_err(|e| e.to_string())?;
 
-        self.record_print_log("resend", &logged, &entry.data, result.clone())
+        self.record_print_log("resend", &logged, &data, result.clone())
             .await;
         result
     }
@@ -241,6 +274,66 @@ mod tests {
             connection: Connection::Network,
             capture_path: None,
         }
+    }
+
+    #[tokio::test]
+    async fn slow_probes_leave_capacity_for_http_printing() {
+        use crate::http_server::test_util::build_test_router;
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let printer = sample_printer("127.0.0.1", listener.local_addr().unwrap().port());
+        let mut cfg = AppConfig {
+            allow_local_scripts: true,
+            ..Default::default()
+        };
+        cfg.upsert_printer(printer.clone(), true);
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().into(), cfg);
+        // Keep two checks in progress until after printing, without depending on network timing.
+        let slow = [state.try_probe().unwrap(), state.try_probe().unwrap()];
+        for _ in 0..2 {
+            let status = state.probe_status(printer.clone()).await.unwrap();
+            assert_eq!(status.status, "busy");
+            assert!(status.error_messages.is_empty());
+        }
+        assert_eq!(state.device_io.available_permits(), 2);
+        let accept = tokio::spawn(accept_one_payload(listener));
+        let response = build_test_router(state.http_shared())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .body(Body::from(r#"{"data":"^XA^XZ"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(accept.await.unwrap(), b"^XA^XZ");
+        drop(slow);
+        assert_eq!(
+            state.device_io.available_permits(),
+            MAX_CONCURRENT_DEVICE_IO
+        );
+        assert!(state.try_probe().is_some());
+    }
+
+    #[tokio::test]
+    async fn saturated_device_io_does_not_leak_probe_permits() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().into(), AppConfig::default());
+        let held = state
+            .device_io
+            .try_acquire_many(MAX_CONCURRENT_DEVICE_IO as u32)
+            .unwrap();
+        assert!(state.try_probe().is_none());
+        drop(held);
+        assert_eq!(state.probes.available_permits(), MAX_CONCURRENT_PROBES);
     }
 
     #[tokio::test]

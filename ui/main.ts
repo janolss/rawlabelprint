@@ -93,7 +93,7 @@ let savedPortValue = "9100";
 let themePreference: ThemePreference = "system";
 let systemThemeMql: MediaQueryList | null = null;
 const STATUS_DEBOUNCE_MS = 30_000;
-const STATUS_CHECK_CONCURRENCY = 4;
+const STATUS_CHECK_CONCURRENCY = 2;
 
 function normalizeTheme(value: unknown): ThemePreference {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
@@ -194,15 +194,10 @@ function findSavedPrinter(address: string | undefined): PrinterInfo | undefined 
 
 async function checkPrinterStatus(printer: PrinterInfo): Promise<UiPrinterStatus> {
   const status = await invoke<PrinterStatus>("check_printer_status", { printer });
-  if (status.status === "online") {
-    return {
-      kind: "online",
-      detail: status.detail || undefined,
-    };
-  }
+  const kind = status.status;
   return {
-    kind: "offline",
-    detail: status.detail || status.errorMessages?.join(", ") || "unreachable",
+    kind: kind === "online" || kind === "offline" || kind === "busy" ? kind : "unknown",
+    detail: status.detail || status.errorMessages?.join(", ") || undefined,
   };
 }
 
@@ -217,7 +212,7 @@ async function refreshPrinterStatus(address: string): Promise<void> {
     statusCheckedAt.set(address, Date.now());
   } catch (e) {
     printerStatuses.set(address, {
-      kind: "offline",
+      kind: "unknown",
       detail: String(e),
     });
     statusCheckedAt.set(address, Date.now());
@@ -252,7 +247,7 @@ async function refreshAllPrinterStatuses(respectDebounce = false): Promise<void>
         } catch (e) {
           if (seq !== statusRefreshSeq) return;
           printerStatuses.set(printer.address, {
-            kind: "offline",
+            kind: "unknown",
             detail: String(e),
           });
           statusCheckedAt.set(printer.address, Date.now());

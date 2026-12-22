@@ -78,7 +78,7 @@ export interface UpdateStatus {
   readyToInstall?: boolean;
 }
 
-export type PrinterStatusKind = "checking" | "online" | "offline";
+export type PrinterStatusKind = "checking" | "online" | "offline" | "busy" | "unknown";
 
 export interface UiPrinterStatus {
   kind: PrinterStatusKind;
