@@ -241,7 +241,9 @@ Artifacts:
 Install the first version with update support manually by dragging RawLabelPrint from
 the DMG into Applications. Launch it from there. When a newer release is available,
 the app downloads and verifies it in the background. Choose **Restart to update**
-in the menu bar to install it.
+in the menu bar to install it. If installation fails, choose **Retry and restart**
+in the overview or retry from the menu bar. The app keeps the verified package
+in memory while that release remains current.
 
 The release workflow builds the DMG and publishes `RawLabelPrint.app.tar.gz` with
 its Tauri signature in the `darwin-aarch64` entry of `latest.json`. It uses the same

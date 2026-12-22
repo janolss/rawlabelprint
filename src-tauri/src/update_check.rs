@@ -4,7 +4,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::{AppHandle, Emitter, Manager, Wry};
@@ -70,6 +69,7 @@ pub struct UpdateStatus {
     pub error: Option<String>,
     /// Installer is downloaded and signature-verified; installing restarts the app.
     pub ready_to_install: bool,
+    pub install_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -83,30 +83,106 @@ struct ReadyUpdate {
     bytes: Vec<u8>,
 }
 
+// Keep the verified package and the release it belongs to under one lock.
+struct UpdateCache<T> {
+    status: UpdateStatus,
+    ready: Option<T>,
+    installing: Option<String>,
+    downloading: bool,
+}
+
+impl<T> UpdateCache<T> {
+    fn new() -> Self {
+        Self {
+            status: UpdateStatus {
+                current: env!("CARGO_PKG_VERSION").to_string(),
+                ..Default::default()
+            },
+            ready: None,
+            installing: None,
+            downloading: false,
+        }
+    }
+
+    fn snapshot(&self) -> UpdateStatus {
+        UpdateStatus {
+            ready_to_install: self.ready.is_some(),
+            ..self.status.clone()
+        }
+    }
+
+    fn set_release(&mut self, release: GithubRelease) {
+        let latest = release.tag_name.trim_start_matches('v').to_string();
+        self.status.available = is_newer(&latest, &self.status.current);
+        if self.status.latest.as_ref() != Some(&latest) || !self.status.available {
+            self.ready = None;
+            self.status.install_error = None;
+        }
+        self.status.latest = Some(latest);
+        self.status.url = release
+            .html_url
+            .starts_with(RELEASES_PAGE_PREFIX)
+            .then_some(release.html_url);
+        self.status.error = None;
+    }
+
+    fn store_verified(&mut self, version: &str, package: T) -> bool {
+        if !self.status.available || self.status.latest.as_deref() != Some(version) {
+            return false;
+        }
+        self.ready = Some(package);
+        self.status.install_error = None;
+        true
+    }
+}
+
+fn install_verified<T>(
+    cache: &Mutex<UpdateCache<T>>,
+    install: impl FnOnce(&T) -> Result<(), String>,
+) -> Result<(), String> {
+    let package = {
+        let mut cache = cache.lock().expect("update cache poisoned");
+        if cache.installing.is_some() {
+            return Err("Update installation already in progress".into());
+        }
+        let package = cache
+            .ready
+            .take()
+            .ok_or("No downloaded update is available")?;
+        cache.installing = cache.status.latest.clone();
+        cache.status.install_error = None;
+        package
+    };
+
+    // The platform installer can block while another release check completes.
+    let result = install(&package);
+    let mut cache = cache.lock().expect("update cache poisoned");
+    let version = cache.installing.take();
+    if let (Err(err), Some(version)) = (&result, version)
+        && cache.store_verified(&version, package)
+    {
+        cache.status.install_error = Some(err.clone());
+    }
+    result
+}
+
 pub struct UpdateState {
-    status: Mutex<UpdateStatus>,
+    cache: Mutex<UpdateCache<ReadyUpdate>>,
     menu: Menu<Wry>,
     tray_item: Mutex<Option<MenuItem<Wry>>>,
-    ready: Mutex<Option<ReadyUpdate>>,
-    downloading: AtomicBool,
 }
 
 impl UpdateState {
     pub fn new(menu: Menu<Wry>) -> Self {
         Self {
-            status: Mutex::new(UpdateStatus {
-                current: env!("CARGO_PKG_VERSION").to_string(),
-                ..Default::default()
-            }),
+            cache: Mutex::new(UpdateCache::new()),
             menu,
             tray_item: Mutex::new(None),
-            ready: Mutex::new(None),
-            downloading: AtomicBool::new(false),
         }
     }
 
     pub fn snapshot(&self) -> UpdateStatus {
-        self.status.lock().expect("update status poisoned").clone()
+        self.cache.lock().expect("update cache poisoned").snapshot()
     }
 }
 
@@ -168,74 +244,69 @@ pub async fn check_now(app: &AppHandle) -> UpdateStatus {
 
     let state = app.state::<UpdateState>();
     let status = {
-        let mut status = state.status.lock().expect("update status poisoned");
-        status.checked_at_ms = Some(now_ms());
+        let mut cache = state.cache.lock().expect("update cache poisoned");
+        cache.status.checked_at_ms = Some(now_ms());
         match result {
-            Ok(release) => {
-                let latest = release.tag_name.trim_start_matches('v').to_string();
-                status.available = is_newer(&latest, &status.current);
-                status.url = release
-                    .html_url
-                    .starts_with(RELEASES_PAGE_PREFIX)
-                    .then_some(release.html_url);
-                status.ready_to_install = state
-                    .ready
-                    .lock()
-                    .expect("ready update poisoned")
-                    .as_ref()
-                    .is_some_and(|r| r.update.version == latest);
-                status.latest = Some(latest);
-                status.error = None;
-            }
+            Ok(release) => cache.set_release(release),
             Err(err) => {
                 tracing::warn!("{err}");
-                status.error = Some(err);
+                cache.status.error = Some(err);
             }
         }
-        status.clone()
+        cache.snapshot()
     };
 
-    if status.available {
-        notify(app, &state, &status);
-        if auto_download() && !status.ready_to_install {
-            spawn_download(app.clone());
-        }
-    } else {
-        crate::tray_status::schedule_refresh(app);
+    notify(app);
+    if status.available && !status.ready_to_install && auto_download() {
+        spawn_download(app.clone());
     }
     status
 }
 
-fn notify(app: &AppHandle, state: &UpdateState, status: &UpdateStatus) {
-    if let Err(err) = sync_tray(app, state, status) {
-        tracing::error!("Failed to update tray for new version: {err}");
+fn notify(app: &AppHandle) {
+    // Publish the current snapshot in menu-event order, even after a slow check.
+    let handle = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let state = handle.state::<UpdateState>();
+        let status = state.snapshot();
+        if let Err(err) = sync_tray(&handle, &state, &status) {
+            tracing::error!("Failed to update tray for new version: {err}");
+        }
+        let _ = handle.emit("update-available", &status);
+        crate::tray_status::schedule_refresh(&handle);
+    }) {
+        tracing::error!("Failed to publish update status: {err}");
     }
-    let _ = app.emit("update-available", status);
-    crate::tray_status::schedule_refresh(app);
 }
 
 /// Fetches `latest.json` through the updater plugin, downloads and verifies the installer,
 /// and keeps the bytes in memory until the user picks "Restart to update".
 fn spawn_download(app: AppHandle) {
-    let state = app.state::<UpdateState>();
-    if state.downloading.swap(true, Ordering::SeqCst) {
-        return;
+    {
+        let state = app.state::<UpdateState>();
+        let mut cache = state.cache.lock().expect("update cache poisoned");
+        if cache.downloading
+            || cache.ready.is_some()
+            || !cache.status.available
+            || cache.installing == cache.status.latest
+        {
+            return;
+        }
+        cache.downloading = true;
     }
     tauri::async_runtime::spawn(async move {
         let result = download_update(&app).await;
         let state = app.state::<UpdateState>();
-        state.downloading.store(false, Ordering::SeqCst);
+        let mut cache = state.cache.lock().expect("update cache poisoned");
+        cache.downloading = false;
         match result {
             Ok(Some(ready)) => {
                 let version = ready.update.version.clone();
-                *state.ready.lock().expect("ready update poisoned") = Some(ready);
-                let status = {
-                    let mut status = state.status.lock().expect("update status poisoned");
-                    status.ready_to_install = status.latest.as_deref() == Some(version.as_str());
-                    status.clone()
-                };
-                tracing::info!("Update {version} downloaded and ready to install");
-                notify(&app, &state, &status);
+                if cache.store_verified(&version, ready) {
+                    drop(cache);
+                    tracing::info!("Update {version} downloaded and ready to install");
+                    notify(&app);
+                }
             }
             Ok(None) => tracing::info!("Updater manifest reports no newer version"),
             Err(err) => tracing::warn!("Update download failed: {err}"),
@@ -257,17 +328,16 @@ async fn download_update(app: &AppHandle) -> Result<Option<ReadyUpdate>, String>
 
 /// Installs the downloaded update through the platform updater, then restarts.
 pub fn install_update(app: &AppHandle) -> Result<(), String> {
-    let ready = app
-        .state::<UpdateState>()
-        .ready
-        .lock()
-        .expect("ready update poisoned")
-        .take()
-        .ok_or_else(|| "No downloaded update is available".to_string())?;
-    ready
-        .update
-        .install(&ready.bytes)
-        .map_err(|err| format!("Update install failed: {err}"))?;
+    let state = app.state::<UpdateState>();
+    if let Err(err) = install_verified(&state.cache, |ready| {
+        ready
+            .update
+            .install(&ready.bytes)
+            .map_err(|err| format!("Update install failed: {err}"))
+    }) {
+        notify(app);
+        return Err(err);
+    }
     app.restart()
 }
 
@@ -284,14 +354,28 @@ pub fn activate_tray_item(app: &AppHandle) {
     }
 }
 
+fn tray_label(status: &UpdateStatus) -> Option<String> {
+    let latest = status.latest.as_deref().filter(|_| status.available)?;
+    Some(
+        if status.ready_to_install && status.install_error.is_some() {
+            format!("Retry update to v{latest} and restart")
+        } else if status.ready_to_install {
+            format!("Restart to update to v{latest}")
+        } else {
+            format!("Update available: v{latest}…")
+        },
+    )
+}
+
 fn sync_tray(app: &AppHandle, state: &UpdateState, status: &UpdateStatus) -> tauri::Result<()> {
-    let latest = status.latest.as_deref().unwrap_or_default();
-    let label = if status.ready_to_install {
-        format!("Restart to update to v{latest}")
-    } else {
-        format!("Update available: v{latest}…")
-    };
     let mut item = state.tray_item.lock().expect("tray item poisoned");
+    let Some(label) = tray_label(status) else {
+        if let Some(existing) = item.as_ref() {
+            state.menu.remove(existing)?;
+            *item = None;
+        }
+        return Ok(());
+    };
     match item.as_ref() {
         Some(existing) => existing.set_text(&label)?,
         None => {
@@ -329,6 +413,84 @@ pub fn spawn_periodic_check(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn release(version: &str) -> GithubRelease {
+        GithubRelease {
+            tag_name: format!("v{version}"),
+            html_url: RELEASES_LATEST_PAGE.into(),
+        }
+    }
+
+    fn verified_cache() -> Mutex<UpdateCache<Vec<u8>>> {
+        let mut cache = UpdateCache::new();
+        cache.status.current = "1.0.0".into();
+        cache.set_release(release("1.1.0"));
+        assert!(cache.store_verified("1.1.0", vec![1, 2, 3]));
+        Mutex::new(cache)
+    }
+
+    #[test]
+    fn failed_install_can_retry_the_verified_package_without_downloading() {
+        let cache = verified_cache();
+        let err = install_verified(&cache, |bytes| {
+            assert_eq!(bytes, &[1, 2, 3]);
+            assert!(install_verified(&cache, |_| panic!("duplicate install")).is_err());
+            Err("permission denied".into())
+        });
+        assert_eq!(err.unwrap_err(), "permission denied");
+        {
+            let mut cache = cache.lock().unwrap();
+            cache.set_release(release("1.1.0"));
+            let status = cache.snapshot();
+            assert!(status.ready_to_install);
+            assert_eq!(status.install_error.as_deref(), Some("permission denied"));
+            assert_eq!(
+                tray_label(&status).unwrap(),
+                "Retry update to v1.1.0 and restart"
+            );
+        }
+        install_verified(&cache, |bytes| {
+            assert_eq!(bytes, &[1, 2, 3]);
+            Ok(())
+        })
+        .unwrap();
+        let status = cache.lock().unwrap().snapshot();
+        assert!(!status.ready_to_install);
+        assert!(status.install_error.is_none());
+    }
+
+    #[test]
+    fn failed_install_does_not_restore_a_superseded_package() {
+        let cache = verified_cache();
+        let result = install_verified(&cache, |_| {
+            cache.lock().unwrap().set_release(release("1.2.0"));
+            Err("installation failed".into())
+        });
+        assert!(result.is_err());
+        assert!(install_verified(&cache, |_| panic!("stale installer")).is_err());
+        let mut cache = cache.lock().unwrap();
+        let status = cache.snapshot();
+        assert!(!status.ready_to_install);
+        assert!(status.install_error.is_none());
+        assert_eq!(tray_label(&status).unwrap(), "Update available: v1.2.0…");
+        assert!(cache.store_verified("1.2.0", vec![4]));
+        assert_eq!(
+            tray_label(&cache.snapshot()).unwrap(),
+            "Restart to update to v1.2.0"
+        );
+    }
+
+    #[test]
+    fn release_change_invalidates_cached_and_late_downloads() {
+        let cache = verified_cache();
+        let mut cache = cache.lock().unwrap();
+        cache.set_release(release("1.2.0"));
+        assert!(!cache.store_verified("1.1.0", vec![1]));
+        assert!(!cache.snapshot().ready_to_install);
+        cache.set_release(release("1.0.0"));
+        assert!(!cache.store_verified("1.0.0", vec![2]));
+        assert_eq!(tray_label(&cache.snapshot()), None);
+    }
 
     #[test]
     fn parses_tags_with_and_without_prefix() {
