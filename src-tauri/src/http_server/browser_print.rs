@@ -132,6 +132,28 @@ pub(crate) async fn handle_bp_config(State(state): State<HttpSharedState>) -> Re
     )
 }
 
+// A request may have awaited a URL download since resolving its printer.
+// Check the destination and acquire the slot under the same config read lock.
+async fn printer_session(
+    state: &HttpSharedState,
+    origin: &str,
+    printer: &crate::config::PrinterInfo,
+) -> Result<crate::print::PrinterSession, Response> {
+    let config = state.config.read().await;
+    match state.sessions.configured_session(&config, origin, printer) {
+        Ok(Some(session)) => Ok(session),
+        Ok(None) => Err(json_err_code(
+            StatusCode::NOT_FOUND,
+            DEVICE_NOT_FOUND,
+            "Printer configuration changed",
+        )),
+        Err(_) => Err(json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Printer session unavailable",
+        )),
+    }
+}
+
 pub(crate) async fn handle_write(
     State(state): State<HttpSharedState>,
     Extension(SessionOrigin(origin)): Extension<SessionOrigin>,
@@ -168,13 +190,14 @@ pub(crate) async fn handle_write(
             return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many print operations");
         }
     };
-    let uid = printer.browser_print_uid();
-    let sessions = state.sessions.clone();
-    let printer_for_write = printer.clone();
+    let session = match printer_session(&state, &origin, &printer).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let data_for_write = data.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        sessions.write(&uid, &origin, &printer_for_write, &data_for_write)
+        session.write(&data_for_write)
     })
     .await;
 
@@ -274,13 +297,14 @@ async fn handle_convert_inner(
                 ));
             }
         };
-        let uid = printer.browser_print_uid();
-        let sessions = state.sessions.clone();
-        let printer_for_write = printer.clone();
+        let session = match printer_session(state, &origin, &printer).await {
+            Ok(session) => session,
+            Err(response) => return Ok(response),
+        };
         let blob_for_write = blob.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            sessions.write(&uid, &origin, &printer_for_write, &blob_for_write)
+            session.write(&blob_for_write)
         })
         .await
         .map_err(|e| e.to_string())
@@ -342,11 +366,13 @@ pub(crate) async fn handle_read(
             return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many print operations");
         }
     };
-    let uid = printer.browser_print_uid();
-    let sessions = state.sessions.clone();
+    let session = match printer_session(&state, &origin, &printer).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        sessions.read(&uid, &origin, &printer)
+        session.read()
     })
     .await;
 
@@ -490,6 +516,187 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(write.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn device_request(state: &HttpSharedState, origin: &str, data: Option<&str>) -> Response {
+        let mut body = json!({"device": {"uid": "SERIAL1"}});
+        if let Some(data) = data {
+            body["data"] = json!(data);
+        }
+        build_test_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(if data.is_some() { "/write" } else { "/read" })
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, origin)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn accept_job(
+        listener: &tokio::net::TcpListener,
+        expected: &[u8],
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut actual = vec![0; expected.len()];
+            socket.read_exact(&mut actual).await.unwrap();
+            assert_eq!(actual, expected);
+            socket
+        })
+        .await
+        .expect("expected a fresh connection to the selected printer")
+    }
+
+    #[tokio::test]
+    async fn saved_port_change_redirects_the_next_write_and_read_for_the_same_serial() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let original = lan_printer("127.0.0.1", old.local_addr().unwrap().port());
+        let mut config = crate::config::AppConfig::default();
+        let a = "https://a.test";
+        let b = "https://b.test";
+        config.allow_origin(a);
+        config.allow_origin(b);
+        config.upsert_printer(original.clone(), true);
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new(dir.path().into(), config);
+        let http = state.http_shared();
+        assert_eq!(
+            device_request(&http, a, Some("first")).await.status(),
+            StatusCode::OK
+        );
+        let _old_socket = accept_job(&old, b"first").await;
+
+        let port = new.local_addr().unwrap().port();
+        state
+            .update_config(|cfg| {
+                cfg.update_printer(
+                    &original.address,
+                    None,
+                    original.address.clone(),
+                    port,
+                    None,
+                )
+            })
+            .await
+            .unwrap();
+        // A request that was waiting for a URL fetch cannot acquire the old destination.
+        assert!(
+            matches!(printer_session(&http, a, &original).await, Err(r) if r.status() == StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            device_request(&http, a, Some("~HI")).await.status(),
+            StatusCode::OK
+        );
+        let mut socket_a = accept_job(&new, b"~HI").await;
+        assert_eq!(
+            device_request(&http, b, Some("~HI")).await.status(),
+            StatusCode::OK
+        );
+        let mut socket_b = accept_job(&new, b"~HI").await;
+        // A display-only edit must preserve both pending replies.
+        state
+            .update_config(|cfg| {
+                cfg.update_printer(
+                    &original.address,
+                    Some("Renamed".into()),
+                    original.address.clone(),
+                    port,
+                    None,
+                )
+            })
+            .await
+            .unwrap();
+        socket_a.write_all(b"A\x03").await.unwrap();
+        socket_b.write_all(b"B\x03").await.unwrap();
+        assert_eq!(
+            body_bytes(device_request(&http, b, None).await).await,
+            b"B\x03"
+        );
+        assert_eq!(
+            body_bytes(device_request(&http, a, None).await).await,
+            b"A\x03"
+        );
+
+        // Importing the original port must open a new socket, even though its
+        // previous connection would still be inside the idle timeout.
+        let payload = json!({
+            "defaultPrinter": original, "addedPrinters": [],
+            "allowedOrigins": [a, b], "deniedOrigins": []
+        })
+        .to_string();
+        state
+            .update_config(|cfg| crate::config::import_printer_site(cfg, &payload))
+            .await
+            .unwrap();
+        assert_eq!(
+            device_request(&http, a, Some("back")).await.status(),
+            StatusCode::OK
+        );
+        let _fresh = accept_job(&old, b"back").await;
+    }
+
+    #[tokio::test]
+    async fn removed_printer_cannot_restore_an_old_session_after_reimport() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let printer = lan_printer("127.0.0.1", listener.local_addr().unwrap().port());
+        let mut config = crate::config::AppConfig::default();
+        let origin = "https://app.test";
+        config.allow_origin(origin);
+        config.upsert_printer(printer.clone(), true);
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new(dir.path().into(), config);
+        let http = state.http_shared();
+        assert_eq!(
+            device_request(&http, origin, Some("~HI")).await.status(),
+            StatusCode::OK
+        );
+        let mut socket = accept_job(&listener, b"~HI").await;
+        let outstanding = printer_session(&http, origin, &printer).await.unwrap();
+        state
+            .update_config(|cfg| {
+                cfg.remove_printer(&printer.address);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            device_request(&http, origin, Some("removed"))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let payload = json!({
+            "defaultPrinter": printer, "addedPrinters": [],
+            "allowedOrigins": [origin], "deniedOrigins": []
+        })
+        .to_string();
+        state
+            .update_config(|cfg| crate::config::import_printer_site(cfg, &payload))
+            .await
+            .unwrap();
+        socket.write_all(b"old\x03").await.unwrap();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || outstanding.read())
+                .await
+                .unwrap()
+                .unwrap(),
+            "old\x03"
+        );
+        assert_eq!(
+            device_request(&http, origin, Some("new")).await.status(),
+            StatusCode::OK
+        );
+        let _fresh = accept_job(&listener, b"new").await;
     }
 
     #[tokio::test]

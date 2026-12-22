@@ -1,9 +1,9 @@
 //! RAW printing over TCP (LAN) or USB CDC/serial, plus HQES status.
 //! Also keeps short-lived sessions for Browser Print write→read flows.
 
-use crate::config::{Connection, PrinterInfo};
+use crate::config::{AppConfig, Connection, PrinterInfo};
 use crate::usb_discovery::find_port_path_by_serial;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -110,15 +110,55 @@ fn query_reply_frames(data: &[u8]) -> Option<usize> {
     }
 }
 
-pub(crate) fn session_key(origin: &str, uid: &str) -> String {
-    format!("{origin}\u{1}{uid}")
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SessionKey {
+    origin: String,
+    uid: String,
+    connection: Connection,
+    address: String,
+    print_port: u16,
+    capture_path: Option<String>,
 }
 
-/// Open I/O sessions keyed by client origin and device uid (write then read).
+impl SessionKey {
+    fn new(origin: &str, printer: &PrinterInfo) -> Self {
+        Self {
+            origin: origin.to_owned(),
+            uid: printer.browser_print_uid(),
+            connection: printer.connection,
+            address: printer.address.clone(),
+            print_port: printer.print_port,
+            capture_path: printer.capture_path.clone(),
+        }
+    }
+
+    fn is_configured(&self, config: &AppConfig) -> bool {
+        config
+            .added_printers
+            .iter()
+            .chain(&config.default_printer)
+            .any(|p| {
+                self.connection == p.connection
+                    && self.address == p.address
+                    && self.print_port == p.print_port
+                    && self.uid == p.browser_print_uid()
+                    && self.capture_path == p.capture_path
+            })
+    }
+}
+
+// One lock per website and printer endpoint. Removing the entry detaches even
+// an in-flight operation: it can finish but cannot put its socket back in the pool.
+type SessionSlot = Arc<Mutex<Option<DeviceSession>>>;
+
 #[derive(Default)]
 pub struct DeviceSessionPool {
-    inner: Mutex<HashMap<String, DeviceSession>>,
-    gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    inner: Mutex<HashMap<SessionKey, SessionSlot>>,
+}
+
+pub(crate) struct PrinterSession {
+    printer: PrinterInfo,
+    slot: SessionSlot,
 }
 
 impl DeviceSessionPool {
@@ -126,130 +166,111 @@ impl DeviceSessionPool {
         Self::default()
     }
 
-    fn purge_idle(map: &mut HashMap<String, DeviceSession>) {
-        map.retain(|_, s| s.last_used.elapsed() < SESSION_IDLE);
-    }
-
-    fn insert_session(
-        map: &mut HashMap<String, DeviceSession>,
-        uid: &str,
-        stream: PrinterStream,
-        query: Option<usize>,
-    ) {
-        if map.len() >= MAX_DEVICE_SESSIONS
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, session)| session.last_used)
-                .map(|(key, _)| key.clone())
-        {
-            map.remove(&oldest);
-        }
-        map.insert(
-            uid.to_string(),
-            DeviceSession {
-                stream,
-                last_used: Instant::now(),
-                expected_etx: query.unwrap_or(0),
-                awaiting_reply: query.is_some(),
-            },
-        );
-    }
-
-    fn gate_for(
-        gates: &Mutex<HashMap<String, Arc<Mutex<()>>>>,
-        key: &str,
-    ) -> Result<Arc<Mutex<()>>, String> {
-        let mut map = gates.lock().map_err(|e| e.to_string())?;
-        Ok(map
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone())
-    }
-
-    fn drop_idle_gates(gates: &mut HashMap<String, Arc<Mutex<()>>>, live: &HashSet<String>) {
-        gates.retain(|key, gate| live.contains(key) || gate.try_lock().is_err());
+    fn purge_idle(map: &mut HashMap<SessionKey, SessionSlot>) {
+        map.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.try_lock().is_ok_and(|session| {
+                    session
+                        .as_ref()
+                        .is_some_and(|s| s.last_used.elapsed() < SESSION_IDLE)
+                })
+        });
     }
 
     pub fn purge_idle_sessions(&self) {
-        // Snapshot live keys so `inner` is released before `gates` is locked.
-        let live_keys: HashSet<String> = {
-            let Ok(mut map) = self.inner.lock() else {
-                return;
-            };
+        if let Ok(mut map) = self.inner.lock() {
             Self::purge_idle(&mut map);
-            map.keys().cloned().collect()
-        };
-        if let Ok(mut gates) = self.gates.lock() {
-            Self::drop_idle_gates(&mut gates, &live_keys);
         }
     }
 
-    pub fn write(
+    /// Called while the config write lock still excludes new session lookups.
+    pub fn retain_configured(&self, config: &AppConfig) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|key, _| key.is_configured(config));
+    }
+
+    pub(crate) fn configured_session(
         &self,
-        uid: &str,
+        config: &AppConfig,
         origin: &str,
         printer: &PrinterInfo,
-        data: &[u8],
-    ) -> Result<(), String> {
-        if printer.connection == Connection::Virtual {
-            return accept_virtual_payload(printer, data);
+    ) -> Result<Option<PrinterSession>, String> {
+        let key = SessionKey::new(origin, printer);
+        if !key.is_configured(config) {
+            return Ok(None);
         }
-        let key = session_key(origin, uid);
-        let gate = Self::gate_for(&self.gates, &key)?;
-        let _gate = gate.lock().map_err(|e| e.to_string())?;
+        self.acquire(key, printer).map(Some)
+    }
+
+    fn acquire(&self, key: SessionKey, printer: &PrinterInfo) -> Result<PrinterSession, String> {
+        if printer.is_virtual() {
+            return Ok(PrinterSession {
+                printer: printer.clone(),
+                slot: Arc::default(),
+            });
+        }
+        let mut map = self.inner.lock().map_err(|e| e.to_string())?;
+        Self::purge_idle(&mut map);
+        if !map.contains_key(&key) && map.len() >= MAX_DEVICE_SESSIONS {
+            // Never wait on printer I/O or evict a slot held by an active request.
+            let oldest = map
+                .iter()
+                .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+                .min_by_key(|(_, slot)| {
+                    slot.try_lock()
+                        .ok()
+                        .and_then(|s| s.as_ref().map(|s| s.last_used))
+                })
+                .map(|(key, _)| key.clone())
+                .ok_or("All printer sessions are busy")?;
+            map.remove(&oldest);
+        }
+        Ok(PrinterSession {
+            printer: printer.clone(),
+            slot: map.entry(key).or_default().clone(),
+        })
+    }
+}
+
+impl PrinterSession {
+    pub fn write(self, data: &[u8]) -> Result<(), String> {
+        if self.printer.is_virtual() {
+            return accept_virtual_payload(&self.printer, data);
+        }
+        let mut slot = self.slot.lock().map_err(|e| e.to_string())?;
         let query = query_reply_frames(data);
-
-        let existing = {
-            let mut map = self.inner.lock().map_err(|e| e.to_string())?;
-            Self::purge_idle(&mut map);
-            map.remove(&key)
-        };
-
-        let mut stream = if let Some(mut session) = existing {
+        let mut stream = if let Some(mut session) = slot.take() {
             if query.is_some() {
                 drain_pending(&mut session.stream);
             }
-            match write_payload(&mut session.stream, data) {
-                Ok(()) => {
-                    let mut map = self.inner.lock().map_err(|e| e.to_string())?;
-                    Self::insert_session(&mut map, &key, session.stream, query);
-                    return Ok(());
-                }
-                Err(err) => return Err(err),
-            }
+            session.stream
         } else {
-            connect_printer(printer)?
+            connect_printer(&self.printer)?
         };
-
         write_payload(&mut stream, data)?;
-        let mut map = self.inner.lock().map_err(|e| e.to_string())?;
-        Self::insert_session(&mut map, &key, stream, query);
+        *slot = Some(DeviceSession {
+            stream,
+            last_used: Instant::now(),
+            expected_etx: query.unwrap_or(0),
+            awaiting_reply: query.is_some(),
+        });
         Ok(())
     }
 
-    pub fn read(&self, uid: &str, origin: &str, printer: &PrinterInfo) -> Result<String, String> {
-        if printer.connection == Connection::Virtual {
+    pub fn read(self) -> Result<String, String> {
+        if self.printer.is_virtual() {
             return Ok(String::new());
         }
-        let key = session_key(origin, uid);
-        let gate = Self::gate_for(&self.gates, &key)?;
-        let _gate = gate.lock().map_err(|e| e.to_string())?;
-
-        let taken = {
-            let mut map = self.inner.lock().map_err(|e| e.to_string())?;
-            Self::purge_idle(&mut map);
-            map.remove(&key)
-        };
-        let mut session = match taken {
-            Some(s) => s,
+        let mut slot = self.slot.lock().map_err(|e| e.to_string())?;
+        let mut session = match slot.take() {
+            Some(session) => session,
             None => DeviceSession {
-                stream: connect_printer(printer)?,
+                stream: connect_printer(&self.printer)?,
                 last_used: Instant::now(),
                 expected_etx: 0,
                 awaiting_reply: false,
             },
         };
-
         let buf = if session.awaiting_reply {
             read_query_reply(&mut session.stream, session.expected_etx)
         } else {
@@ -258,9 +279,7 @@ impl DeviceSessionPool {
         session.awaiting_reply = false;
         session.expected_etx = 0;
         session.last_used = Instant::now();
-
-        let mut map = self.inner.lock().map_err(|e| e.to_string())?;
-        Self::insert_session(&mut map, &key, session.stream, None);
+        *slot = Some(session);
         Ok(String::from_utf8_lossy_owned(buf))
     }
 }
@@ -1024,7 +1043,7 @@ mod tests {
         let zpl = b"^XA^FDHi^FS^XZ";
         {
             let pool = DeviceSessionPool::new();
-            pool.write("MOCK1", "", &printer, zpl).unwrap();
+            pool.session("", &printer).unwrap().write(zpl).unwrap();
         } // drop closes TCP so mock read_to_end completes
 
         handle.join().unwrap();
@@ -1053,12 +1072,16 @@ mod tests {
             capture_path: None,
         };
         let pool = DeviceSessionPool::new();
-        pool.write("MOCK1", "", &printer, b"x").unwrap();
+        pool.session("", &printer).unwrap().write(b"x").unwrap();
         handle.join().unwrap();
         pool.inner
             .lock()
             .unwrap()
-            .get_mut(&session_key("", "MOCK1"))
+            .get_mut(&SessionKey::new("", &printer))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .as_mut()
             .unwrap()
             .last_used = Instant::now() - SESSION_IDLE - Duration::from_secs(1);
 
@@ -1092,22 +1115,31 @@ mod tests {
         };
         let pool = DeviceSessionPool::new();
         for index in 0..MAX_DEVICE_SESSIONS {
-            pool.write(&format!("MOCK{index}"), "", &printer, b"x")
+            pool.session(&format!("https://{index}.test"), &printer)
+                .unwrap()
+                .write(b"x")
                 .unwrap();
         }
         pool.inner
             .lock()
             .unwrap()
-            .get_mut(&session_key("", "MOCK0"))
+            .get_mut(&SessionKey::new("https://0.test", &printer))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .as_mut()
             .unwrap()
             .last_used = Instant::now() - Duration::from_secs(5);
-        pool.write("MOCK-new", "", &printer, b"x").unwrap();
+        pool.session("https://new.test", &printer)
+            .unwrap()
+            .write(b"x")
+            .unwrap();
         handle.join().unwrap();
 
         let sessions = pool.inner.lock().unwrap();
         assert_eq!(sessions.len(), MAX_DEVICE_SESSIONS);
-        assert!(!sessions.contains_key(&session_key("", "MOCK0")));
-        assert!(sessions.contains_key(&session_key("", "MOCK-new")));
+        assert!(!sessions.contains_key(&SessionKey::new("https://0.test", &printer)));
+        assert!(sessions.contains_key(&SessionKey::new("https://new.test", &printer)));
     }
 
     #[test]
@@ -1121,6 +1153,30 @@ mod tests {
         );
         assert_eq!(query_reply_frames(b"^XA^FDHi^FS^XZ"), None);
         assert_eq!(query_reply_frames(b"^XA^FDgetvar^FS^XZ"), None);
+    }
+
+    impl DeviceSessionPool {
+        fn session(&self, origin: &str, printer: &PrinterInfo) -> Result<PrinterSession, String> {
+            self.acquire(SessionKey::new(origin, printer), printer)
+        }
+    }
+
+    #[test]
+    fn session_identity_tracks_the_connection_but_not_the_display_name() {
+        let printer = mock_printer(9100);
+        let key = SessionKey::new("https://a.test", &printer);
+        let mut edited = printer.clone();
+        edited.name = Some("New name".into());
+        assert_eq!(key, SessionKey::new("https://a.test", &edited));
+        assert_ne!(key, SessionKey::new("https://b.test", &printer));
+        edited.address = "127.0.0.2".into();
+        assert_ne!(key, SessionKey::new("https://a.test", &edited));
+        edited = printer.clone();
+        edited.connection = Connection::Usb;
+        assert_ne!(key, SessionKey::new("https://a.test", &edited));
+        edited = printer;
+        edited.print_port += 1;
+        assert_ne!(key, SessionKey::new("https://a.test", &edited));
     }
 
     fn mock_printer(port: u16) -> PrinterInfo {
@@ -1171,8 +1227,11 @@ mod tests {
         let (port, handle) = spawn_replying_printer(600, frames, 400);
         let pool = DeviceSessionPool::new();
         let printer = mock_printer(port);
-        pool.write("MOCK1", "", &printer, b"~hs\r\n").unwrap();
-        let reply = pool.read("MOCK1", "", &printer).unwrap();
+        pool.session("", &printer)
+            .unwrap()
+            .write(b"~hs\r\n")
+            .unwrap();
+        let reply = pool.session("", &printer).unwrap().read().unwrap();
         assert_eq!(reply.matches('\u{3}').count(), 3, "reply: {reply:?}");
         handle.join().unwrap();
     }
@@ -1186,8 +1245,11 @@ mod tests {
         );
         let pool = DeviceSessionPool::new();
         let printer = mock_printer(port);
-        pool.write("MOCK1", "", &printer, b"~hi\r\n").unwrap();
-        let reply = pool.read("MOCK1", "", &printer).unwrap();
+        pool.session("", &printer)
+            .unwrap()
+            .write(b"~hi\r\n")
+            .unwrap();
+        let reply = pool.session("", &printer).unwrap().read().unwrap();
         assert!(
             reply.contains("ZD421") && reply.ends_with("\u{3}\r\n"),
             "reply: {reply:?}"
@@ -1211,14 +1273,11 @@ mod tests {
         let (port, handle) = spawn_replying_printer(400, vec![b"\"ready\"".to_vec()], 0);
         let pool = DeviceSessionPool::new();
         let printer = mock_printer(port);
-        pool.write(
-            "MOCK1",
-            "",
-            &printer,
-            b"! U1 getvar \"device.host_status\"\r\n",
-        )
-        .unwrap();
-        let reply = pool.read("MOCK1", "", &printer).unwrap();
+        pool.session("", &printer)
+            .unwrap()
+            .write(b"! U1 getvar \"device.host_status\"\r\n")
+            .unwrap();
+        let reply = pool.session("", &printer).unwrap().read().unwrap();
         assert_eq!(reply, "\"ready\"");
         handle.join().unwrap();
     }
@@ -1228,10 +1287,12 @@ mod tests {
         let (port, handle) = spawn_replying_printer(0, vec![], 0);
         let pool = DeviceSessionPool::new();
         let printer = mock_printer(port);
-        pool.write("MOCK1", "", &printer, b"^XA^FDHi^FS^XZ")
+        pool.session("", &printer)
+            .unwrap()
+            .write(b"^XA^FDHi^FS^XZ")
             .unwrap();
         let started = Instant::now();
-        let reply = pool.read("MOCK1", "", &printer).unwrap();
+        let reply = pool.session("", &printer).unwrap().read().unwrap();
         assert!(reply.is_empty());
         assert!(started.elapsed() < Duration::from_secs(1));
         handle.join().unwrap();
@@ -1276,11 +1337,12 @@ mod tests {
         assert_eq!(get_printer_status(&printer).status, "online");
 
         let pool = DeviceSessionPool::new();
-        pool.write("virtual:Preview", "", &printer, b"SESS")
-            .unwrap();
+        pool.session("", &printer).unwrap().write(b"SESS").unwrap();
         assert!(std::fs::read(&capture).unwrap().ends_with(b"SESS"));
         assert!(
-            pool.read("virtual:Preview", "", &printer)
+            pool.session("", &printer)
+                .unwrap()
+                .read()
                 .unwrap()
                 .is_empty()
         );

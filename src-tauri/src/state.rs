@@ -114,6 +114,7 @@ impl AppState {
                 !next.allowed_origins.contains(origin) && !next.denied_origins.contains(origin)
             });
         }
+        self.sessions.retain_configured(&next);
         *current = next.clone();
         if let Some(listener) = listener {
             *http = Ok(start_http_server(listener, self.http_shared()));

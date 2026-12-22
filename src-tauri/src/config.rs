@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_DENIED_ORIGINS: usize = 128;
 static CONFIG_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Connection {
     #[default]
