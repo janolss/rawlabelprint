@@ -20,11 +20,11 @@
     <li>Launch RawLabelPrint (menu bar / system tray icon).</li>
     <li>Search or add the printer, save it, and set it as the default. A search result is not printable until it is saved.</li>
     <li>
-      Serve this repo from the root and open this page. A <code>file://</code> URL still needs approval and is easy to miss.
-      <pre>python3 -m http.server 8080</pre>
+      Serve this repo over HTTP from the project root. Local <code>file://</code> pages cannot be approved.
+      <pre>python3 -m http.server 8080 --bind 127.0.0.1</pre>
       Then open <code>http://127.0.0.1:8080/test/quickstart-browserprint.html</code>.
     </li>
-    <li>The first request appears under <strong>Allowed websites</strong>. Approve <code>http://127.0.0.1:8080</code> and send again.</li>
+    <li>The first request appears under <strong>Websites → Pending</strong>. Approve <code>http://127.0.0.1:8080</code> and send again.</li>
   </ol>
 
   <label for="data">ZPL</label>

@@ -5,6 +5,7 @@
  * Usage:
  *   node scripts/sync-version.mjs          # write package.json version to the other files
  *   node scripts/sync-version.mjs --check  # exit 1 if versions diverge
+ *   node scripts/sync-version.mjs --check --tag vX.Y.Z  # also check a release tag
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -66,6 +67,12 @@ function check() {
     ([, version]) => version !== expected,
   );
 
+  const tagIndex = process.argv.indexOf("--tag");
+  if (tagIndex !== -1 && process.argv[tagIndex + 1] !== `v${expected}`) {
+    console.error(`Expected release tag v${expected}, got ${process.argv[tagIndex + 1] ?? "(missing)"}`);
+    process.exit(1);
+  }
+
   if (mismatches.length === 0) {
     console.log(`Versions in sync: ${expected}`);
     return;
@@ -116,7 +123,7 @@ function sync() {
   }
 }
 
-if (process.argv.includes("--check")) {
+if (process.argv.includes("--check") || process.argv.includes("--tag")) {
   check();
 } else {
   sync();

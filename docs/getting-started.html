@@ -91,8 +91,9 @@
 <p><strong>Alternatives</strong></p>
 <ul>
 <li><strong>Add manually</strong> — name, IP address, and print port (usually <code>9100</code>).</li>
-<li><strong>Virtual printer</strong> — for testing without hardware (jobs appear under <strong>Prints</strong>).</li>
+<li><strong>Virtual printer</strong> — for testing without hardware (jobs appear under <strong>Prints</strong> even when capture of other jobs is off).</li>
 </ul>
+<p>A virtual printer with a <strong>Capture file</strong> appends raw job data to that file. Anyone who can read the file can see the labels. Clearing <strong>Recent prints</strong> leaves the file intact.</p>
 <p>Importing a file replaces your printers and website permissions. Only import files you trust. Import clears virtual printer capture paths. To save future jobs to a file, edit the virtual printer under <strong>Printers</strong>, enter a local <strong>Capture file</strong> path and save. This choice persists across restarts.</p>
 <p>Use <strong>Test print</strong> on a saved printer to confirm RawLabelPrint can reach it. The status badge shows <strong>Online</strong> or <strong>Offline</strong> after a successful check. <strong>Busy</strong> means all available checks are in use. <strong>Unknown</strong> means the app could not determine the printer status. Click the badge to recheck.</p>
 <hr>
@@ -104,7 +105,8 @@
 <li>Settings opens on <strong>Websites</strong>, with the site under <strong>Pending</strong>.</li>
 <li>Click <strong>Allow</strong>, then try again from the website.</li>
 </ol>
-<p>You can <strong>Deny</strong> a site, or <strong>Remove</strong> an allowed/denied entry later. Only <strong>Allowed</strong> sites may print (unless you enable <strong>Allow local scripts</strong> for tools like curl — leave that off for normal browser use).</p>
+<p>Approve only websites you trust with all saved printers. You can <strong>Deny</strong> a site or <strong>Remove</strong> an entry later. After 128 denials, each new denial removes the oldest entry. That website can ask again and still needs approval.</p>
+<p>Leave <strong>Allow local scripts</strong> off unless you need tools like curl. Website approval cannot identify local programs, which can supply their own request headers.</p>
 <hr>
 <h2>4. If nothing prints</h2>
 <p>Work through this short checklist:</p>
@@ -129,7 +131,7 @@
 </tr>
 <tr>
 <td>Is the website Allowed?</td>
-<td><strong>Websites</strong> — pending sites need <strong>Allow</strong>; <strong>Denied</strong> sites stay blocked until removed.</td>
+<td><strong>Websites</strong> — pending sites need <strong>Allow</strong>. Remove a <strong>Denied</strong> entry and try again to request approval.</td>
 </tr>
 <tr>
 <td>Did the request reach the app?</td>
@@ -142,6 +144,9 @@
 <li><strong>Windows:</strong> Allow the app through Windows Firewall (private networks) so printer search works.</li>
 <li><strong>USB:</strong> Run <strong>Search Zebra printers</strong> after plugging in; the printer must appear as a CDC/ACM (serial/COM) device.</li>
 </ul>
+<h2>5. Install updates</h2>
+<p>On Apple Silicon Macs, drag the app from the DMG into <strong>Applications</strong> for the first installation and launch it there. On these Macs, Windows (NSIS) and Linux (AppImage), the app downloads and verifies updates in the background. Save your work and choose <strong>Restart to update</strong>. If installation fails, choose <strong>Retry and restart</strong> in the overview.</p>
+<p>For Linux DEB and other installations without automatic downloads, open the release page from the update notice and install the new package manually.</p>
 <p>Still stuck? Ask your IT contact, or see the project README for technical detail.</p>
 
 <p class="source">Generated from <code>docs/getting-started.md</code>.</p>

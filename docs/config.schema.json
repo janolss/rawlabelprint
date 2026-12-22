@@ -7,7 +7,9 @@
   "properties": {
     "listenAddress": { "type": "string", "const": "127.0.0.1" },
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-    "defaultPrinter": { "$ref": "#/$defs/printer" },
+    "defaultPrinter": {
+      "anyOf": [{ "$ref": "#/$defs/printer" }, { "type": "null" }]
+    },
     "addedPrinters": {
       "type": "array",
       "items": { "$ref": "#/$defs/printer" }
@@ -49,10 +51,26 @@
     {
       "listenAddress": "127.0.0.1",
       "port": 9100,
+      "defaultPrinter": null,
+      "addedPrinters": [],
+      "launchAtLogin": false,
+      "browserPrintCompatible": true,
+      "debugLogging": false,
+      "allowLocalScripts": false,
+      "theme": "system",
+      "allowedOrigins": [],
+      "deniedOrigins": []
+    },
+    {
+      "listenAddress": "127.0.0.1",
+      "port": 9100,
       "defaultPrinter": {
         "name": "Preview",
         "model": "",
+        "firmware": "",
+        "serialNumber": "",
         "address": "Preview",
+        "port": 0,
         "printPort": 0,
         "configPort": 0,
         "connection": "virtual",
@@ -62,7 +80,10 @@
         {
           "name": "Preview",
           "model": "",
+          "firmware": "",
+          "serialNumber": "",
           "address": "Preview",
+          "port": 0,
           "printPort": 0,
           "configPort": 0,
           "connection": "virtual",
@@ -71,7 +92,10 @@
         {
           "name": "LAN",
           "model": "ZD421",
+          "firmware": "",
+          "serialNumber": "",
           "address": "10.0.0.5",
+          "port": 0,
           "printPort": 9100,
           "configPort": 80,
           "connection": "network"

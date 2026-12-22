@@ -30,7 +30,9 @@ A search result is **not** available to websites until you save it.
 **Alternatives**
 
 - **Add manually** — name, IP address, and print port (usually `9100`).
-- **Virtual printer** — for testing without hardware (jobs appear under **Prints**).
+- **Virtual printer** — for testing without hardware (jobs appear under **Prints** even when capture of other jobs is off).
+
+A virtual printer with a **Capture file** appends raw job data to that file. Anyone who can read the file can see the labels. Clearing **Recent prints** leaves the file intact.
 
 Importing a file replaces your printers and website permissions. Only import files you trust. Import clears virtual printer capture paths. To save future jobs to a file, edit the virtual printer under **Printers**, enter a local **Capture file** path and save. This choice persists across restarts.
 
@@ -48,7 +50,9 @@ The first time a website lists printers or sends a print job, RawLabelPrint bloc
 2. Settings opens on **Websites**, with the site under **Pending**.
 3. Click **Allow**, then try again from the website.
 
-You can **Deny** a site, or **Remove** an allowed/denied entry later. Only **Allowed** sites may print (unless you enable **Allow local scripts** for tools like curl — leave that off for normal browser use).
+Approve only websites you trust with all saved printers. You can **Deny** a site or **Remove** an entry later. After 128 denials, each new denial removes the oldest entry. That website can ask again and still needs approval.
+
+Leave **Allow local scripts** off unless you need tools like curl. Website approval cannot identify local programs, which can supply their own request headers.
 
 ---
 
@@ -61,7 +65,7 @@ Work through this short checklist:
 | Is RawLabelPrint running? | Look for the tray icon. Launch the app if it is missing. |
 | Is a printer saved and set as default? | **Printers** — save at least one printer; set a default if the website does not name a printer. |
 | Is the printer Online? | **Test print** or **↻**. Fix network/USB, then try again. |
-| Is the website Allowed? | **Websites** — pending sites need **Allow**; **Denied** sites stay blocked until removed. |
+| Is the website Allowed? | **Websites** — pending sites need **Allow**. Remove a **Denied** entry and try again to request approval. |
 | Did the request reach the app? | Enable **Capture recent print requests** on the **Prints** page, print again, and check **Recent prints**. |
 
 **Platform tips**
@@ -69,5 +73,11 @@ Work through this short checklist:
 - **macOS:** Allow RawLabelPrint under **System Settings → Privacy & Security → Local Network** if discovery or TCP to the printer fails.
 - **Windows:** Allow the app through Windows Firewall (private networks) so printer search works.
 - **USB:** Run **Search Zebra printers** after plugging in; the printer must appear as a CDC/ACM (serial/COM) device.
+
+## 5. Install updates
+
+On Apple Silicon Macs, drag the app from the DMG into **Applications** for the first installation and launch it there. On these Macs, Windows (NSIS) and Linux (AppImage), the app downloads and verifies updates in the background. Save your work and choose **Restart to update**. If installation fails, choose **Retry and restart** in the overview.
+
+For Linux DEB and other installations without automatic downloads, open the release page from the update notice and install the new package manually.
 
 Still stuck? Ask your IT contact, or see the project README for technical detail.

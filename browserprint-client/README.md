@@ -51,6 +51,8 @@ const bp = createBrowserPrint({
 // or later: bp.allowedUrlOrigins = ["https://cdn.example.com"];
 ```
 
+The HTTPS example covers browser downloads such as `loadFileFromUrl`. The client checks the URL origin before sending a request. RawLabelPrint fetches `sendUrl` resources itself and supports only `http://` for that operation. Safari on HTTPS pages defaults to port 9101, which RawLabelPrint does not serve. See [agent limitations](../README.md#notes).
+
 When set and non-empty, only matching origins are accepted. Origin allowlisting for the Browser Print HTTP API itself remains on the RawLabelPrint agent.
 
 ## Security notes for host apps
