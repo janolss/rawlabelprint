@@ -9,6 +9,7 @@
 //! (curl/scripts) are allowed only when Settings enables local scripts.
 //! Browser origins must be approved once in Settings.
 
+use crate::config::AppConfig;
 use crate::http_server::HttpSharedState;
 use crate::http_server::response::{ORIGIN_DENIED, json_err_code};
 use axum::extract::{Request, State};
@@ -21,19 +22,21 @@ pub(crate) const DENIED_STATUS: StatusCode = StatusCode::FORBIDDEN;
 const MAX_PENDING_ORIGINS: usize = 128;
 const PENDING_ORIGIN_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Normalize Origin for storage/compare (trim + lowercase).
-pub fn normalize_origin(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
-}
-
-/// Extract Origin from headers. Empty / missing → None (non-browser clients).
-pub fn request_origin(headers: &HeaderMap) -> Option<String> {
-    let value = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(normalize_origin(value))
+/// Only an absent header is eligible for the local script policy.
+fn request_origin(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("Multiple Origin headers are not allowed.");
+    }
+    value
+        .to_str()
+        .ok()
+        .and_then(AppConfig::normalize_origin)
+        .map(Some)
+        .ok_or("Expected an HTTP or HTTPS website origin.")
 }
 
 pub fn deny_message(origin: &str) -> String {
@@ -52,10 +55,9 @@ fn browser_fetch_metadata(headers: &HeaderMap) -> bool {
         || headers.contains_key("sec-fetch-dest")
 }
 
-/// Origin string used to isolate device sessions. Empty when the client sent none.
-pub fn session_origin(headers: &HeaderMap) -> String {
-    request_origin(headers).unwrap_or_default()
-}
+/// Canonical website identity for device sessions, empty for authorized local scripts.
+#[derive(Clone)]
+pub(crate) struct SessionOrigin(pub String);
 
 /// Reflect request Origin for CORS; omit when the client sent none (curl/scripts).
 fn apply_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
@@ -89,23 +91,27 @@ fn preflight_response(req_headers: &HeaderMap, origin: Option<&str>) -> Response
 /// queue so preflight does not spam Settings; GET/POST still enqueue pending.
 pub async fn origin_cors_middleware(
     State(state): State<HttpSharedState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let headers = req.headers().clone();
-    let method = req.method().clone();
-    let origin = request_origin(&headers);
+    let headers = req.headers();
+    let origin = match request_origin(headers) {
+        Ok(origin) => origin,
+        Err(msg) => return json_err_code(DENIED_STATUS, ORIGIN_DENIED, msg),
+    };
 
-    if method == Method::OPTIONS {
-        return preflight_response(&headers, origin.as_deref());
+    if req.method() == Method::OPTIONS {
+        return preflight_response(headers, origin.as_deref());
     }
 
-    if let Err((status, msg)) = ensure_origin_allowed(&state, &headers).await {
+    if let Err((status, msg)) = authorize(&state, headers, origin.as_deref()).await {
         let mut response = json_err_code(status, ORIGIN_DENIED, msg);
         apply_cors_headers(response.headers_mut(), origin.as_deref());
         return response;
     }
 
+    req.extensions_mut()
+        .insert(SessionOrigin(origin.clone().unwrap_or_default()));
     let mut response = next.run(req).await;
     apply_cors_headers(response.headers_mut(), origin.as_deref());
     response
@@ -113,11 +119,12 @@ pub async fn origin_cors_middleware(
 
 /// Returns Ok(()) if the request may use printers.
 /// A new browser origin is queued for approval. A denied origin is not queued again.
-pub async fn ensure_origin_allowed(
+async fn authorize(
     state: &HttpSharedState,
     headers: &HeaderMap,
+    origin: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
-    let Some(origin) = request_origin(headers) else {
+    let Some(origin) = origin else {
         if browser_fetch_metadata(headers) {
             return Err((
                 DENIED_STATUS,
@@ -135,10 +142,10 @@ pub async fn ensure_origin_allowed(
 
     {
         let cfg = state.config.read().await;
-        if cfg.is_origin_denied(&origin) {
-            return Err((DENIED_STATUS, denied_message(&origin)));
+        if cfg.is_origin_denied(origin) {
+            return Err((DENIED_STATUS, denied_message(origin)));
         }
-        if cfg.is_origin_allowed(&origin) {
+        if cfg.is_origin_allowed(origin) {
             return Ok(());
         }
     }
@@ -146,18 +153,18 @@ pub async fn ensure_origin_allowed(
     let newly_pending = {
         let mut pending = state.pending_origins.write().await;
         prune_expired_pending(&mut pending, Instant::now());
-        if pending.contains_key(&origin) || pending.len() >= MAX_PENDING_ORIGINS {
+        if pending.contains_key(origin) || pending.len() >= MAX_PENDING_ORIGINS {
             false
         } else {
-            pending.insert(origin.clone(), Instant::now());
+            pending.insert(origin.to_owned(), Instant::now());
             true
         }
     };
     if newly_pending {
-        let _ = state.pending_tx.send(origin.clone());
+        let _ = state.pending_tx.send(origin.to_owned());
     }
 
-    Err((DENIED_STATUS, deny_message(&origin)))
+    Err((DENIED_STATUS, deny_message(origin)))
 }
 
 pub async fn list_pending(state: &HttpSharedState) -> Vec<String> {
@@ -171,8 +178,7 @@ fn prune_expired_pending(pending: &mut crate::http_server::PendingOrigins, now: 
 }
 
 pub async fn dismiss_pending(state: &HttpSharedState, origin: &str) -> bool {
-    let key = normalize_origin(origin);
-    state.pending_origins.write().await.remove(&key).is_some()
+    state.pending_origins.write().await.remove(origin).is_some()
 }
 
 /// Snapshot type used by Settings UI.
@@ -229,12 +235,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn normalize_lowercases() {
-        assert_eq!(
-            normalize_origin(" https://Hotel.Example.COM "),
-            "https://hotel.example.com"
-        );
+    async fn ensure_origin_allowed(
+        state: &HttpSharedState,
+        headers: &HeaderMap,
+    ) -> Result<(), (StatusCode, String)> {
+        let origin = request_origin(headers).unwrap();
+        authorize(state, headers, origin.as_deref()).await
     }
 
     #[tokio::test]
@@ -339,11 +345,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn request_origin_ignores_blank() {
-        let mut h = HeaderMap::new();
-        h.insert(axum::http::header::ORIGIN, HeaderValue::from_static("   "));
-        assert!(request_origin(&h).is_none());
+    #[tokio::test]
+    async fn invalid_origins_are_never_local_scripts_or_pending_websites() {
+        let state = test_state(true, None);
+        {
+            let mut cfg = state.config.write().await;
+            cfg.allow_local_scripts = true;
+            cfg.allow_origin("https://app.example");
+        }
+        let app = build_test_router(state.clone());
+        for method in [Method::GET, Method::OPTIONS] {
+            for value in [
+                "null",
+                "   ",
+                "file://",
+                "https://app.example/page",
+                "duplicate",
+                "non-ascii",
+            ] {
+                let mut req = Request::builder()
+                    .method(method.clone())
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap();
+                let headers = req.headers_mut();
+                match value {
+                    "duplicate" => {
+                        headers.append(
+                            header::ORIGIN,
+                            HeaderValue::from_static("https://app.example"),
+                        );
+                        headers.append(
+                            header::ORIGIN,
+                            HeaderValue::from_static("https://other.example"),
+                        );
+                    }
+                    "non-ascii" => {
+                        headers.insert(header::ORIGIN, HeaderValue::from_bytes(&[0xff]).unwrap());
+                    }
+                    _ => *headers = headers_with_origin(value),
+                }
+                let response = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{value}");
+                assert_eq!(acao(&response), None);
+            }
+        }
+        assert!(list_pending(&state).await.is_empty());
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use crate::http_server::fetch::fetch_url_bytes;
 use crate::http_server::multipart::{
     multipart_boundary, parse_multipart_parts, parse_write_request,
 };
-use crate::http_server::origin::session_origin;
+use crate::http_server::origin::SessionOrigin;
 use crate::http_server::resolve::{
     BrowserDeviceRef, collect_known_printers, resolve_by_device_ref,
 };
@@ -11,6 +11,7 @@ use crate::http_server::response::{
     COMPAT_DISABLED, DEVICE_NOT_FOUND, PRINTER_UNREACHABLE, empty_ok, json_err, json_err_code,
     json_ok, public_print_error, text_ok,
 };
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -133,6 +134,7 @@ pub(crate) async fn handle_bp_config(State(state): State<HttpSharedState>) -> Re
 
 pub(crate) async fn handle_write(
     State(state): State<HttpSharedState>,
+    Extension(SessionOrigin(origin)): Extension<SessionOrigin>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -167,7 +169,6 @@ pub(crate) async fn handle_write(
         }
     };
     let uid = printer.browser_print_uid();
-    let origin = session_origin(&headers);
     let sessions = state.sessions.clone();
     let printer_for_write = printer.clone();
     let data_for_write = data.clone();
@@ -200,13 +201,14 @@ pub(crate) async fn handle_write(
 
 pub(crate) async fn handle_convert(
     State(state): State<HttpSharedState>,
+    Extension(SessionOrigin(origin)): Extension<SessionOrigin>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if let Err(resp) = require_compatible(&state).await {
         return resp;
     }
-    match handle_convert_inner(&state, &headers, &body, false).await {
+    match handle_convert_inner(&state, &headers, &body, origin).await {
         Ok(resp) => resp,
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),
     }
@@ -214,13 +216,14 @@ pub(crate) async fn handle_convert(
 
 pub(crate) async fn handle_convert_scan(
     State(state): State<HttpSharedState>,
+    Extension(SessionOrigin(origin)): Extension<SessionOrigin>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if let Err(resp) = require_compatible(&state).await {
         return resp;
     }
-    match handle_convert_inner(&state, &headers, &body, true).await {
+    match handle_convert_inner(&state, &headers, &body, origin).await {
         Ok(resp) => resp,
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),
     }
@@ -230,7 +233,7 @@ async fn handle_convert_inner(
     state: &HttpSharedState,
     headers: &HeaderMap,
     body: &[u8],
-    _scan: bool,
+    origin: String,
 ) -> Result<Response, String> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -272,7 +275,6 @@ async fn handle_convert_inner(
             }
         };
         let uid = printer.browser_print_uid();
-        let origin = session_origin(headers);
         let sessions = state.sessions.clone();
         let printer_for_write = printer.clone();
         let blob_for_write = blob.clone();
@@ -318,7 +320,7 @@ fn blob_looks_like_raw_label(blob: &[u8]) -> bool {
 
 pub(crate) async fn handle_read(
     State(state): State<HttpSharedState>,
-    headers: HeaderMap,
+    Extension(SessionOrigin(origin)): Extension<SessionOrigin>,
     body: Bytes,
 ) -> Response {
     if let Err(resp) = require_compatible(&state).await {
@@ -341,7 +343,6 @@ pub(crate) async fn handle_read(
         }
     };
     let uid = printer.browser_print_uid();
-    let origin = session_origin(&headers);
     let sessions = state.sessions.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -540,8 +541,13 @@ mod tests {
         let state = state_with_printer(lan_printer("127.0.0.1", addr.port()), true).await;
         let zpl = "^XA^FDWriteLog^FS^XZ";
         let body = format!(r#"{{"device":{{"uid":"SERIAL1"}},"data":"{zpl}"}}"#);
-        let response =
-            handle_write(State(state.clone()), HeaderMap::new(), Bytes::from(body)).await;
+        let response = handle_write(
+            State(state.clone()),
+            Extension(SessionOrigin(String::new())),
+            HeaderMap::new(),
+            Bytes::from(body),
+        )
+        .await;
         let (parts, _) = response.into_response().into_parts();
         assert_eq!(parts.status, StatusCode::OK);
 
@@ -579,7 +585,13 @@ Content-Disposition: form-data; name=\"blob\"\r\n\r\n\
             HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}")).unwrap(),
         );
 
-        let response = handle_convert(State(state.clone()), headers, Bytes::from(body)).await;
+        let response = handle_convert(
+            State(state.clone()),
+            Extension(SessionOrigin(String::new())),
+            headers,
+            Bytes::from(body),
+        )
+        .await;
         let (parts, _) = response.into_response().into_parts();
         assert_eq!(parts.status, StatusCode::OK);
 

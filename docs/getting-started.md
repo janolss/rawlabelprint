@@ -32,11 +32,15 @@ A search result is **not** available to websites until you save it.
 - **Add manually** — name, IP address, and print port (usually `9100`).
 - **Virtual printer** — for testing without hardware (jobs appear under **Prints**).
 
+Importing a file replaces your printers and website permissions. Only import files you trust. Import clears virtual printer capture paths. To save future jobs to a file, edit the virtual printer under **Printers**, enter a local **Capture file** path and save. This choice persists across restarts.
+
 Use **Test print** on a saved printer to confirm RawLabelPrint can reach it. Status shows **Online** or **Offline**; use **↻** to recheck.
 
 ---
 
 ## 3. Approve websites that print
+
+Use an HTTP or HTTPS website. If you are testing a local HTML page, serve it over HTTP instead of opening the file directly.
 
 The first time a website lists printers or sends a print job, RawLabelPrint blocks it until you allow that site.
 
