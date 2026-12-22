@@ -1,5 +1,5 @@
 //! Update check against the GitHub Releases API. Every platform gets a notification;
-//! Windows (NSIS) and Linux (AppImage) additionally download the signed installer via
+//! Windows (NSIS), macOS (Apple Silicon) and Linux (AppImage) download the signed update via
 //! `tauri-plugin-updater` and install it when the user chooses to restart.
 
 use serde::{Deserialize, Serialize};
@@ -11,10 +11,21 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-/// Windows (NSIS) always auto-downloads. Linux only does so for AppImage builds — the
-/// release pipeline ships `linux-x86_64-appimage`, and `.deb` cannot install that artifact.
-/// macOS is not part of the release pipeline.
+// The macOS updater replaces the whole bundle. Never target a loose Cargo binary.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn is_mac_app(exe: &std::path::Path) -> bool {
+    exe.parent().is_some_and(|dir| {
+        dir.ends_with("Contents/MacOS")
+            && dir.ancestors().nth(2).and_then(|app| app.extension()) == Some("app".as_ref())
+    })
+}
+
+/// Only download for formats and architectures published in latest.json.
 fn auto_download() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        std::env::current_exe().is_ok_and(|exe| is_mac_app(&exe))
+    }
     #[cfg(target_os = "windows")]
     {
         true
@@ -26,7 +37,11 @@ fn auto_download() -> bool {
             Some(tauri::utils::config::BundleType::AppImage)
         )
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
     {
         false
     }
@@ -240,8 +255,7 @@ async fn download_update(app: &AppHandle) -> Result<Option<ReadyUpdate>, String>
     Ok(Some(ReadyUpdate { update, bytes }))
 }
 
-/// Installs the downloaded update through the platform updater (NSIS on Windows, AppImage
-/// on Linux), then restarts so the new version takes over.
+/// Installs the downloaded update through the platform updater, then restarts.
 pub fn install_update(app: &AppHandle) -> Result<(), String> {
     let ready = app
         .state::<UpdateState>()
@@ -333,6 +347,17 @@ mod tests {
         assert!(!is_newer("0.4.0", "0.4.0"));
         assert!(!is_newer("0.3.9", "0.4.0"));
         assert!(!is_newer("garbage", "0.4.0"));
+    }
+
+    #[test]
+    fn mac_updates_require_an_app_bundle() {
+        assert!(is_mac_app(
+            "/Applications/RawLabelPrint.app/Contents/MacOS/rawlabelprint".as_ref()
+        ));
+        assert!(!is_mac_app("target/release/rawlabelprint".as_ref()));
+        assert!(!is_mac_app(
+            "/tmp/build/Contents/MacOS/rawlabelprint".as_ref()
+        ));
     }
 
     #[test]

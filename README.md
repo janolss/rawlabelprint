@@ -230,6 +230,18 @@ Artifacts:
 - `src-tauri/target/release/bundle/macos/RawLabelPrint.app`
 - `src-tauri/target/release/bundle/dmg/RawLabelPrint_*.dmg`
 
+### Automatic updates on Apple Silicon
+
+Install the first version with update support manually by dragging RawLabelPrint from
+the DMG into Applications. Launch it from there. When a newer release is available,
+the app downloads and verifies it in the background. Choose **Restart to update**
+in the menu bar to install it.
+
+The release workflow builds the DMG and publishes `RawLabelPrint.app.tar.gz` with
+its Tauri signature in the `darwin-aarch64` entry of `latest.json`. It uses the same
+Tauri signing secrets as Windows and Linux. The macOS app itself is ad-hoc signed
+in CI and is not notarized. Gatekeeper may require approval on first launch.
+
 ### Signing / notarization
 
 Set the signing identity via environment variable (do **not** commit it in `tauri.conf.json`):
