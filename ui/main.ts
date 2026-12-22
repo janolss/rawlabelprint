@@ -713,7 +713,11 @@ els.importPrintersBtn.addEventListener("click", () => {
 els.importPrintersFile.addEventListener("change", async () => {
   const file = els.importPrintersFile.files?.[0];
   if (!file) return;
-  if (!confirm("Replace saved printers and website lists with this file?")) {
+  if (!confirm(
+    "Replace saved printers and website permissions with this file? " +
+    "Only import files you trust. Virtual printer capture paths will be cleared. " +
+    "You can set them again under Printers."
+  )) {
     els.importPrintersFile.value = "";
     return;
   }
@@ -724,7 +728,7 @@ els.importPrintersFile.addEventListener("change", async () => {
     applyConfig(currentConfig);
     await refreshAllPrinterStatuses();
     await refreshOriginPermissions();
-    els.transferStatus.textContent = "Imported printers and websites.";
+    els.transferStatus.textContent = "Imported printers and websites. Virtual printer capture paths are set locally under Printers.";
   } catch (e) {
     els.transferStatus.textContent = `Status: error (${e})`;
   } finally {

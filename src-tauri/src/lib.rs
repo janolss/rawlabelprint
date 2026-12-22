@@ -400,10 +400,7 @@ async fn approve_origin(
     state: tauri::State<'_, Arc<AppState>>,
     origin: String,
 ) -> Result<OriginPermissions, String> {
-    let key = AppConfig::normalize_origin(&origin);
-    if key.is_empty() {
-        return Err("Origin is required".into());
-    }
+    let key = AppConfig::normalize_origin(&origin).ok_or("Invalid website origin")?;
     {
         let mut cfg = state.config.write().await;
         cfg.allow_origin(&key);
@@ -420,10 +417,7 @@ async fn deny_origin(
     state: tauri::State<'_, Arc<AppState>>,
     origin: String,
 ) -> Result<OriginPermissions, String> {
-    let key = AppConfig::normalize_origin(&origin);
-    if key.is_empty() {
-        return Err("Origin is required".into());
-    }
+    let key = AppConfig::normalize_origin(&origin).ok_or("Invalid website origin")?;
     {
         let mut cfg = state.config.write().await;
         cfg.deny_origin(&key);

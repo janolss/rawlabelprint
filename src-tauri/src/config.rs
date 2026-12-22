@@ -292,33 +292,38 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn normalize_origin(raw: &str) -> String {
-        raw.trim().to_ascii_lowercase()
+    /// Only accept a serialized web origin. Parsing a full URL and discarding
+    /// its path or credentials would silently broaden a website permission.
+    pub fn normalize_origin(raw: &str) -> Option<String> {
+        let raw = raw.trim().to_ascii_lowercase();
+        if raw.contains(['*', ',']) {
+            return None;
+        }
+        let url = tauri::Url::parse(&raw).ok()?;
+        let default_port = match url.scheme() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        let origin = url.origin().ascii_serialization();
+        (raw == origin || raw == format!("{origin}:{default_port}")).then_some(origin)
     }
 
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
-        let key = Self::normalize_origin(origin);
-        self.allowed_origins
-            .iter()
-            .any(|o| Self::normalize_origin(o) == key)
+        Self::normalize_origin(origin).is_some_and(|key| self.allowed_origins.contains(&key))
     }
 
     pub fn is_origin_denied(&self, origin: &str) -> bool {
-        let key = Self::normalize_origin(origin);
-        self.denied_origins
-            .iter()
-            .any(|o| Self::normalize_origin(o) == key)
+        Self::normalize_origin(origin).is_some_and(|key| self.denied_origins.contains(&key))
     }
 
     /// Insert origin into the soft allowlist. Returns true if newly added.
     pub fn allow_origin(&mut self, origin: &str) -> bool {
-        let key = Self::normalize_origin(origin);
-        if key.is_empty() {
+        let Some(key) = Self::normalize_origin(origin) else {
             return false;
-        }
-        self.denied_origins
-            .retain(|o| Self::normalize_origin(o) != key);
-        if self.is_origin_allowed(&key) {
+        };
+        self.denied_origins.retain(|o| o != &key);
+        if self.allowed_origins.contains(&key) {
             return false;
         }
         self.allowed_origins.push(key);
@@ -327,13 +332,11 @@ impl AppConfig {
 
     /// Record a denial. Drops the oldest entry past the cap. Returns true if newly stored.
     pub fn deny_origin(&mut self, origin: &str) -> bool {
-        let key = Self::normalize_origin(origin);
-        if key.is_empty() {
+        let Some(key) = Self::normalize_origin(origin) else {
             return false;
-        }
-        self.allowed_origins
-            .retain(|o| Self::normalize_origin(o) != key);
-        if self.is_origin_denied(&key) {
+        };
+        self.allowed_origins.retain(|o| o != &key);
+        if self.denied_origins.contains(&key) {
             return false;
         }
         if self.denied_origins.len() >= MAX_DENIED_ORIGINS {
@@ -344,19 +347,21 @@ impl AppConfig {
     }
 
     pub fn remove_denied_origin(&mut self, origin: &str) -> bool {
-        let key = Self::normalize_origin(origin);
+        let Some(key) = Self::normalize_origin(origin) else {
+            return false;
+        };
         let before = self.denied_origins.len();
-        self.denied_origins
-            .retain(|o| Self::normalize_origin(o) != key);
+        self.denied_origins.retain(|o| o != &key);
         self.denied_origins.len() != before
     }
 
     /// Remove origin from the soft allowlist. Returns true if it was present.
     pub fn revoke_origin(&mut self, origin: &str) -> bool {
-        let key = Self::normalize_origin(origin);
+        let Some(key) = Self::normalize_origin(origin) else {
+            return false;
+        };
         let before = self.allowed_origins.len();
-        self.allowed_origins
-            .retain(|o| Self::normalize_origin(o) != key);
+        self.allowed_origins.retain(|o| o != &key);
         self.allowed_origins.len() != before
     }
 
@@ -510,6 +515,13 @@ pub fn load_config(app_data_dir: &Path) -> Result<AppConfig, String> {
         }
     };
     config.listen_address = sanitize_listen_address(&config.listen_address);
+    // Older versions accepted arbitrary strings. Keep usable permissions even
+    // when some entries are invalid and preserve locally configured file paths.
+    config.allowed_origins = normalize_origins(&config.allowed_origins, false)?;
+    config.denied_origins = normalize_origins(&config.denied_origins, false)?;
+    config
+        .allowed_origins
+        .retain(|key| !config.denied_origins.contains(key));
     config.normalize_saved_printers();
     Ok(config)
 }
@@ -586,19 +598,27 @@ struct PrinterSiteFile {
     denied_origins: Vec<String>,
 }
 
-fn normalize_imported_origins(raw: &[String]) -> Vec<String> {
+fn normalize_origins(raw: &[String], strict: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for origin in raw {
-        let key = AppConfig::normalize_origin(origin);
-        if key.is_empty() || out.iter().any(|existing| existing == &key) {
+        let Some(key) = AppConfig::normalize_origin(origin) else {
+            if strict {
+                return Err(
+                    "Invalid website origin. Use an HTTP or HTTPS origin without a path.".into(),
+                );
+            }
             continue;
+        };
+        if !out.contains(&key) {
+            out.push(key);
         }
-        out.push(key);
     }
-    out
+    Ok(out)
 }
 
 fn prepare_imported_printer(mut printer: PrinterInfo) -> Result<PrinterInfo, String> {
+    // Capture destinations must be selected on the machine that writes the file.
+    printer.capture_path = None;
     printer.name = printer
         .name
         .as_deref()
@@ -614,7 +634,6 @@ fn prepare_imported_printer(mut printer: PrinterInfo) -> Result<PrinterInfo, Str
             if printer.config_port == 0 {
                 printer.config_port = default_config_port();
             }
-            printer.capture_path = None;
         }
         Connection::Usb => {
             let address = printer.address.trim().to_string();
@@ -624,7 +643,6 @@ fn prepare_imported_printer(mut printer: PrinterInfo) -> Result<PrinterInfo, Str
             printer.address = address;
             printer.print_port = 0;
             printer.config_port = 0;
-            printer.capture_path = None;
         }
         Connection::Virtual => {
             let address = printer.address.trim().to_string();
@@ -639,15 +657,6 @@ fn prepare_imported_printer(mut printer: PrinterInfo) -> Result<PrinterInfo, Str
             }
             printer.print_port = 0;
             printer.config_port = 0;
-            let capture = printer.capture_path.take();
-            printer.capture_path = capture.and_then(|path| {
-                let trimmed = path.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                }
-            });
         }
     }
     Ok(printer)
@@ -666,8 +675,8 @@ pub fn import_printer_site(config: &mut AppConfig, json: &str) -> Result<(), Str
         .into_iter()
         .map(prepare_imported_printer)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut allowed_origins = normalize_imported_origins(&parsed.allowed_origins);
-    let denied_origins = normalize_imported_origins(&parsed.denied_origins);
+    let mut allowed_origins = normalize_origins(&parsed.allowed_origins, true)?;
+    let denied_origins = normalize_origins(&parsed.denied_origins, true)?;
     if denied_origins.len() > MAX_DENIED_ORIGINS {
         return Err(format!("At most {MAX_DENIED_ORIGINS} denied websites"));
     }
@@ -698,6 +707,99 @@ mod tests {
             connection: Connection::Network,
             capture_path: None,
         }
+    }
+
+    #[test]
+    fn only_serialized_web_origins_can_be_approved() {
+        let mut cfg = AppConfig::default();
+        for origin in [
+            "null",
+            "file://",
+            "ftp://example.com",
+            "https://*.example.com",
+            "https://user@example.com",
+            "https://example.com/path",
+            "http://example.com/",
+            "https://example.com?query",
+            "https://example.com#fragment",
+            "http://example.com:65536",
+        ] {
+            assert!(!cfg.allow_origin(origin), "{origin}");
+        }
+        assert!(cfg.allowed_origins.is_empty());
+        assert!(cfg.allow_origin(" HTTP://Localhost:80 "));
+        assert!(cfg.is_origin_allowed("http://localhost"));
+        assert!(!cfg.is_origin_allowed("http://localhost:8080"));
+        assert!(cfg.allow_origin("https://[::1]:8443"));
+    }
+
+    #[test]
+    fn loading_legacy_permissions_keeps_valid_sites_and_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            allowed_origins: vec![
+                "null".into(),
+                "HTTPS://App.Example:443".into(),
+                "http://blocked.test".into(),
+            ],
+            denied_origins: vec!["file://".into(), "HTTP://blocked.test:80".into()],
+            ..AppConfig::default()
+        };
+        save_config(dir.path(), &cfg).unwrap();
+        let loaded = load_config(dir.path()).unwrap();
+        assert_eq!(loaded.allowed_origins, ["https://app.example"]);
+        assert_eq!(loaded.denied_origins, ["http://blocked.test"]);
+    }
+
+    #[test]
+    fn invalid_imported_websites_leave_existing_permissions_unchanged() {
+        let mut cfg = AppConfig::default();
+        cfg.allow_origin("https://app.example");
+        for key in ["allowedOrigins", "deniedOrigins"] {
+            let mut payload =
+                serde_json::json!({"addedPrinters": [], "allowedOrigins": [], "deniedOrigins": []});
+            payload[key] = serde_json::json!(["null"]);
+            let err = import_printer_site(&mut cfg, &payload.to_string()).unwrap_err();
+            assert!(err.contains("Invalid website origin"));
+            assert_eq!(cfg.allowed_origins, ["https://app.example"]);
+        }
+    }
+
+    #[test]
+    fn imported_virtual_printers_only_capture_after_local_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.zpl");
+        let printer = |address: &str| {
+            serde_json::json!({
+                "address": address, "model": "", "connection": "virtual", "capturePath": path,
+            })
+        };
+        let payload = serde_json::json!({
+            "defaultPrinter": printer("Preview"), "addedPrinters": [printer("Other")],
+            "allowedOrigins": [], "deniedOrigins": [],
+        });
+        let mut cfg = AppConfig::default();
+        import_printer_site(&mut cfg, &payload.to_string()).unwrap();
+        assert!(cfg.default_printer.as_ref().unwrap().capture_path.is_none());
+        assert_eq!(cfg.added_printers.len(), 2);
+        for printer in &cfg.added_printers {
+            assert!(printer.capture_path.is_none());
+            crate::print::send_raw_bytes_to_printer(printer, b"ignored").unwrap();
+        }
+        assert!(!path.exists());
+        cfg.update_printer(
+            "Preview",
+            None,
+            "Preview".into(),
+            0,
+            Some(path.display().to_string()),
+        )
+        .unwrap();
+        save_config(dir.path(), &cfg).unwrap();
+        let loaded = load_config(dir.path()).unwrap();
+        crate::print::send_raw_bytes_to_printer(loaded.default_printer.as_ref().unwrap(), b"local")
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"local");
     }
 
     #[test]

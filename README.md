@@ -17,10 +17,10 @@ The app:
 
 1. Launch RawLabelPrint (menu bar / system tray icon).
 2. Search or add the printer and save it. A search result is not printable until it is saved.
-3. Serve this repo and open the page (a `file://` URL still needs approval and is easy to miss):
+3. Serve this repo over HTTP. Opening a local HTML file directly does not provide an approvable website origin.
 
 ```bash
-python3 -m http.server 8080
+python3 -m http.server 8080 --bind 127.0.0.1
 ```
 
 - Simple API: [test/quickstart-simple.html](test/quickstart-simple.html) → `http://127.0.0.1:8080/test/quickstart-simple.html`
@@ -61,13 +61,15 @@ If `printer` is omitted/empty, the **default printer** selected in Settings is u
 
 Only printers saved in Settings are listed or printed. A search result is not visible to clients until it is saved.
 
-Browser pages must be approved once under **Allowed websites**. A browser request that omits `Origin` is rejected. Clients that send neither `Origin` nor browser `Sec-Fetch-*` headers (for example curl) are blocked unless **Allow local scripts** is enabled in Settings. Denied websites stay denied until removed in Settings. The origin gate applies to all HTTP endpoints, including `/config`.
+Approve each HTTP or HTTPS origin under **Allowed websites**. Use the scheme, host and optional port, for example `https://app.example:8443`. Paths and trailing slashes are invalid. The app ignores invalid entries in older local settings at startup and rejects imports containing invalid website entries before replacing any settings.
+
+Requests with a malformed, repeated or `null` origin are rejected even when local scripts are enabled. A browser request that omits `Origin` is rejected. Clients that send neither `Origin` nor browser `Sec-Fetch-*` headers (for example curl) are blocked unless **Allow local scripts** is enabled in Settings. The app retains up to 128 denied websites, dropping the oldest denial when the list is full. The origin gate applies to all HTTP endpoints, including `/config`.
 
 `sendUrl` loads `http://` resources. Loopback, link-local, and multicast addresses are rejected. Private LAN addresses are allowed.
 
-CORS: responses mirror the request `Origin` in `Access-Control-Allow-Origin` (never `*`) and set `Vary: Origin`, including on 403 so soft-allowlist error bodies stay readable in the browser. Preflight (`OPTIONS`) is answered without queuing a pending origin.
+For valid website origins, CORS responses include the origin in `Access-Control-Allow-Origin` and set `Vary: Origin`, including on permission denials. Preflight requests do not queue approval prompts.
 
-Open `test/index.html` in a browser for a simple interactive test page.
+With the local server running, open `http://127.0.0.1:8080/test/index.html` for an interactive test.
 
 ## Compatible mode (Zebra Browser Print API)
 
@@ -100,7 +102,7 @@ This repo includes an independent TypeScript **drop-in** for Zebra `BrowserPrint
 <script src="browserprint-client/dist/BrowserPrint.min.js"></script>
 ```
 
-Interactive check: open [`test/browserprint.html`](test/browserprint.html) with RawLabelPrint running (Compatible mode on). 
+With Compatible mode enabled and the local server running, open `http://127.0.0.1:8080/test/browserprint.html`.
 
 Disable Compatible mode in Settings if you only want the simple `/` API.
 
