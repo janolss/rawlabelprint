@@ -1,3 +1,4 @@
+mod commands;
 mod config;
 mod discovery;
 mod http_server;
@@ -15,13 +16,7 @@ mod tray_status;
 mod update_check;
 mod usb_discovery;
 
-use config::{
-    AppConfig, Connection, PrinterInfo, ThemePreference, import_printer_site, load_config,
-    parse_ip_address, require_listen_port, sanitize_listen_address,
-};
-use http_server::origin::{OriginPermissions, permissions_snapshot};
-use print::{PrinterInfoRow, PrinterStatus, get_printer_sgd_info};
-use print_log::PrintLogSummary;
+use config::{ThemePreference, load_config};
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,8 +28,7 @@ use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_opener::OpenerExt;
 use tray_icon::{PlatformStyle, TrayKind};
 use tray_status::TrayStatusState;
-use update_check::{UpdateState, UpdateStatus};
-use usb_discovery::search_all_printers;
+use update_check::UpdateState;
 
 /// Rendered HTML (from `docs/getting-started.md` via `npm run docs:getting-started`).
 const GETTING_STARTED_REL: &str = "docs/getting-started.html";
@@ -42,409 +36,6 @@ const GETTING_STARTED_REL: &str = "docs/getting-started.html";
 /// LaunchAgent must not point at `target/debug` (breaks Local Network / identity).
 fn autostart_registration_allowed() -> bool {
     !cfg!(debug_assertions)
-}
-
-#[tauri::command]
-async fn get_config(state: tauri::State<'_, Arc<AppState>>) -> Result<AppConfig, String> {
-    Ok(state.config.read().await.clone())
-}
-
-#[tauri::command]
-async fn get_http_status(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
-    Ok(state.http_status().await)
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)] // Tauri injects State/AppHandle; settings stay flat for invoke()
-async fn save_settings(
-    state: tauri::State<'_, Arc<AppState>>,
-    listen_address: String,
-    port: u16,
-    launch_at_login: bool,
-    browser_print_compatible: bool,
-    debug_logging: bool,
-    allow_local_scripts: bool,
-    theme: ThemePreference,
-    app: AppHandle,
-) -> Result<AppConfig, String> {
-    let port = require_listen_port(port)?;
-    let listen_address = sanitize_listen_address(&listen_address);
-    use tauri_plugin_autostart::ManagerExt;
-    let autostart = app.autolaunch();
-    let mut theme_changed = false;
-    let updated = state
-        .update_config_with_autostart(
-            |cfg| {
-                theme_changed = theme != cfg.theme;
-                cfg.listen_address = listen_address;
-                cfg.port = port;
-                cfg.launch_at_login = launch_at_login;
-                cfg.browser_print_compatible = browser_print_compatible;
-                cfg.debug_logging = debug_logging;
-                cfg.allow_local_scripts = allow_local_scripts;
-                cfg.theme = theme;
-                Ok(())
-            },
-            |enabled| {
-                if !autostart_registration_allowed() {
-                    return Ok(enabled);
-                }
-                let previous = autostart.is_enabled().map_err(|e| e.to_string())?;
-                if previous != enabled {
-                    if enabled {
-                        autostart.enable()
-                    } else {
-                        autostart.disable()
-                    }
-                    .map_err(|e| e.to_string())?;
-                }
-                Ok(previous)
-            },
-        )
-        .await?;
-    if theme_changed {
-        apply_settings_window_theme(&app, theme);
-    }
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn discover_printers() -> Result<Vec<PrinterInfo>, String> {
-    let printers = tauri::async_runtime::spawn_blocking(search_all_printers)
-        .await
-        .map_err(|e| e.to_string())??;
-    Ok(printers)
-}
-
-#[tauri::command]
-async fn set_default_printer(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    printer: PrinterInfo,
-) -> Result<AppConfig, String> {
-    let updated = state
-        .update_config(|cfg| {
-            cfg.upsert_printer(printer, true);
-            Ok(())
-        })
-        .await?;
-    tray_status::schedule_default_printer_check(&app);
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn save_printer(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    printer: PrinterInfo,
-    make_default: bool,
-) -> Result<AppConfig, String> {
-    let updated = state
-        .update_config(|cfg| {
-            cfg.upsert_printer(printer, make_default);
-            Ok(())
-        })
-        .await?;
-    tray_status::schedule_default_printer_check(&app);
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn add_manual_printer(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    name: String,
-    address: String,
-    print_port: u16,
-    make_default: bool,
-) -> Result<AppConfig, String> {
-    let address = parse_ip_address(&address)?;
-    let printer = PrinterInfo {
-        name: Some(if name.trim().is_empty() {
-            address.clone()
-        } else {
-            name
-        }),
-        model: "Manual".into(),
-        firmware: String::new(),
-        serial_number: String::new(),
-        address,
-        port: 0,
-        print_port: if print_port == 0 { 9100 } else { print_port },
-        config_port: 80,
-        connection: Connection::Network,
-        capture_path: None,
-    };
-    let updated = state
-        .update_config(|cfg| {
-            cfg.upsert_printer(printer, make_default);
-            Ok(())
-        })
-        .await?;
-    tray_status::schedule_default_printer_check(&app);
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn add_virtual_printer(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    name: String,
-    capture_path: Option<String>,
-    make_default: bool,
-) -> Result<AppConfig, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Name is required".into());
-    }
-    let capture_path = capture_path.and_then(|path| {
-        let trimmed = path.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    });
-    let printer = PrinterInfo {
-        name: Some(name.to_string()),
-        model: String::new(),
-        firmware: String::new(),
-        serial_number: String::new(),
-        address: name.to_string(),
-        port: 0,
-        print_port: 0,
-        config_port: 0,
-        connection: Connection::Virtual,
-        capture_path,
-    };
-    let updated = state
-        .update_config(|cfg| {
-            cfg.upsert_printer(printer, make_default);
-            Ok(())
-        })
-        .await?;
-    tray_status::schedule_default_printer_check(&app);
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn update_printer(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    original_address: String,
-    name: String,
-    address: String,
-    print_port: u16,
-    capture_path: Option<String>,
-) -> Result<AppConfig, String> {
-    let updated = state
-        .update_config(|cfg| {
-            cfg.update_printer(
-                &original_address,
-                if name.trim().is_empty() {
-                    None
-                } else {
-                    Some(name)
-                },
-                address,
-                print_port,
-                capture_path,
-            )
-        })
-        .await?;
-    tray_status::schedule_default_printer_check(&app);
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn import_printers_and_websites(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    payload: String,
-) -> Result<AppConfig, String> {
-    let updated = state
-        .update_config(|cfg| import_printer_site(cfg, &payload))
-        .await?;
-    tray_status::schedule_default_printer_check(&app);
-    tray_status::schedule_refresh(&app);
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn remove_added_printer(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    address: String,
-) -> Result<AppConfig, String> {
-    let updated = state
-        .update_config(|cfg| {
-            cfg.remove_printer(&address);
-            Ok(())
-        })
-        .await?;
-    tray_status::schedule_default_printer_check(&app);
-    Ok(updated)
-}
-
-#[tauri::command]
-async fn check_printer_status(
-    state: tauri::State<'_, Arc<AppState>>,
-    printer: PrinterInfo,
-) -> Result<PrinterStatus, String> {
-    state.probe_status(printer).await
-}
-
-#[tauri::command]
-async fn get_printer_info(
-    state: tauri::State<'_, Arc<AppState>>,
-    printer: PrinterInfo,
-) -> Result<Vec<PrinterInfoRow>, String> {
-    let permit = state
-        .try_probe()
-        .ok_or("Printer info request limit reached. Retry shortly.")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
-        get_printer_sgd_info(&printer)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn test_print(
-    state: tauri::State<'_, Arc<AppState>>,
-    printer: Option<PrinterInfo>,
-) -> Result<(), String> {
-    let target = match printer {
-        Some(p) => p,
-        None => state
-            .config
-            .read()
-            .await
-            .default_printer
-            .clone()
-            .ok_or_else(|| "No default printer selected".to_string())?,
-    };
-    // Minimal ZPL test label
-    let zpl = "^XA^FO50,50^A0N,40,40^FDRawLabelPrint OK^FS^XZ";
-    let logged = target.clone();
-    let zpl_for_send = zpl.to_string();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::print::send_raw_to_printer(&target, &zpl_for_send)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    state
-        .record_print_log("test_print", &logged, zpl.as_bytes(), result.clone())
-        .await;
-    result
-}
-
-#[tauri::command]
-async fn get_print_log(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<PrintLogSummary>, String> {
-    Ok(state.print_log.list_summaries())
-}
-
-#[tauri::command]
-async fn clear_print_log(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
-    state.print_log.clear();
-    Ok(())
-}
-
-#[tauri::command]
-async fn resend_print_log(state: tauri::State<'_, Arc<AppState>>, id: u64) -> Result<(), String> {
-    state.resend_print_log(id).await
-}
-
-#[tauri::command]
-async fn get_origin_permissions(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<OriginPermissions, String> {
-    Ok(permissions_snapshot(&state.http_shared()).await)
-}
-
-#[tauri::command]
-async fn approve_origin(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    origin: String,
-) -> Result<OriginPermissions, String> {
-    let key = AppConfig::normalize_origin(&origin).ok_or("Invalid website origin")?;
-    state
-        .update_config(|cfg| {
-            cfg.allow_origin(&key);
-            Ok(())
-        })
-        .await?;
-    tray_status::schedule_refresh(&app);
-    Ok(permissions_snapshot(&state.http_shared()).await)
-}
-
-#[tauri::command]
-async fn deny_origin(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<AppState>>,
-    origin: String,
-) -> Result<OriginPermissions, String> {
-    let key = AppConfig::normalize_origin(&origin).ok_or("Invalid website origin")?;
-    state
-        .update_config(|cfg| {
-            cfg.deny_origin(&key);
-            Ok(())
-        })
-        .await?;
-    tray_status::schedule_refresh(&app);
-    Ok(permissions_snapshot(&state.http_shared()).await)
-}
-
-#[tauri::command]
-async fn remove_denied_origin(
-    state: tauri::State<'_, Arc<AppState>>,
-    origin: String,
-) -> Result<OriginPermissions, String> {
-    state
-        .update_config(|cfg| {
-            cfg.remove_denied_origin(&origin);
-            Ok(())
-        })
-        .await?;
-    Ok(permissions_snapshot(&state.http_shared()).await)
-}
-
-#[tauri::command]
-async fn revoke_origin(
-    state: tauri::State<'_, Arc<AppState>>,
-    origin: String,
-) -> Result<OriginPermissions, String> {
-    state
-        .update_config(|cfg| {
-            cfg.revoke_origin(&origin);
-            Ok(())
-        })
-        .await?;
-    Ok(permissions_snapshot(&state.http_shared()).await)
-}
-
-#[tauri::command]
-fn get_update_status(state: tauri::State<'_, UpdateState>) -> UpdateStatus {
-    state.snapshot()
-}
-
-#[tauri::command]
-async fn check_for_updates(app: AppHandle) -> Result<UpdateStatus, String> {
-    Ok(update_check::check_now(&app).await)
-}
-
-#[tauri::command]
-fn open_release_page(app: AppHandle) -> Result<(), String> {
-    update_check::open_release_page(&app)
-}
-
-#[tauri::command]
-fn install_update(app: AppHandle) -> Result<(), String> {
-    update_check::install_update(&app)
 }
 
 fn show_settings(app: &AppHandle) {
@@ -719,32 +310,32 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_config,
-            get_http_status,
-            save_settings,
-            discover_printers,
-            set_default_printer,
-            save_printer,
-            add_manual_printer,
-            add_virtual_printer,
-            import_printers_and_websites,
-            update_printer,
-            remove_added_printer,
-            check_printer_status,
-            get_printer_info,
-            test_print,
-            get_print_log,
-            clear_print_log,
-            resend_print_log,
-            get_origin_permissions,
-            approve_origin,
-            deny_origin,
-            remove_denied_origin,
-            revoke_origin,
-            get_update_status,
-            check_for_updates,
-            open_release_page,
-            install_update
+            commands::settings::get_config,
+            commands::settings::get_http_status,
+            commands::settings::save_settings,
+            commands::printers::discover_printers,
+            commands::printers::set_default_printer,
+            commands::printers::save_printer,
+            commands::printers::add_manual_printer,
+            commands::printers::add_virtual_printer,
+            commands::settings::import_printers_and_websites,
+            commands::printers::update_printer,
+            commands::printers::remove_added_printer,
+            commands::printers::check_printer_status,
+            commands::printers::get_printer_info,
+            commands::printers::test_print,
+            commands::print_log::get_print_log,
+            commands::print_log::clear_print_log,
+            commands::print_log::resend_print_log,
+            commands::websites::get_origin_permissions,
+            commands::websites::approve_origin,
+            commands::websites::deny_origin,
+            commands::websites::remove_denied_origin,
+            commands::websites::revoke_origin,
+            commands::updates::get_update_status,
+            commands::updates::check_for_updates,
+            commands::updates::open_release_page,
+            commands::updates::install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running RawLabelPrint");
