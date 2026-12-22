@@ -912,4 +912,85 @@ Content-Disposition: form-data; name=\"blob\"\r\n\r\n\
         );
         assert_eq!(body["code"], "ORIGIN_DENIED");
     }
+
+    const APPROVED: &str = "https://app.example";
+
+    async fn approved_state(printer: crate::config::PrinterInfo) -> HttpSharedState {
+        let state = state_with_printer(printer, true).await;
+        state.config.write().await.allow_origin(APPROVED);
+        state
+    }
+
+    async fn convert_print_request(state: &HttpSharedState, zpl: &str) -> Response {
+        let boundary = "----TestBoundary";
+        let body = format!(
+            "--{boundary}\r\n\
+Content-Disposition: form-data; name=\"json\"\r\n\r\n\
+{{\"device\":{{\"uid\":\"SERIAL1\"}},\"options\":{{\"action\":\"print\"}}}}\r\n\
+--{boundary}\r\n\
+Content-Disposition: form-data; name=\"blob\"\r\n\r\n\
+{zpl}\r\n\
+--{boundary}--\r\n"
+        );
+        build_test_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/convert")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .header(header::ORIGIN, APPROVED)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn write_and_convert_report_exhausted_device_capacity_alike() {
+        let state = approved_state(lan_printer("127.0.0.1", 9)).await;
+        let _held = state
+            .device_io
+            .clone()
+            .acquire_many_owned(crate::http_server::MAX_CONCURRENT_DEVICE_IO as u32)
+            .await
+            .unwrap();
+
+        for response in [
+            device_request(&state, APPROVED, Some("^XA^XZ")).await,
+            convert_print_request(&state, "^XA^XZ").await,
+        ] {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let body = body_json(response).await;
+            assert_eq!(body["error"], "Too many print operations");
+            assert!(body.get("code").is_none());
+        }
+        assert!(state.print_log.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_and_convert_report_unreachable_printers_alike() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let state = approved_state(lan_printer("127.0.0.1", port)).await;
+
+        let write = device_request(&state, APPROVED, Some("^XA^FDw^FS^XZ")).await;
+        let convert = convert_print_request(&state, "^XA^FDc^FS^XZ").await;
+        assert_eq!(write.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(convert.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let write = body_json(write).await;
+        let convert = body_json(convert).await;
+        assert_eq!(write["code"], "PRINTER_UNREACHABLE");
+        assert_eq!(write, convert);
+
+        let entries = state.print_log.list();
+        let routes: Vec<_> = entries.iter().map(|e| e.route.as_str()).collect();
+        assert_eq!(routes, ["/convert", "/write"]);
+        assert!(entries.iter().all(|e| !e.ok && e.error.is_some()));
+    }
 }
