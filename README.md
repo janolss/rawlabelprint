@@ -26,7 +26,7 @@ python3 -m http.server 8080 --bind 127.0.0.1
 - Simple API: [test/quickstart-simple.html](test/quickstart-simple.html) → `http://127.0.0.1:8080/test/quickstart-simple.html`
 - BrowserPrint (Compatible mode on; build the client first with `npm run build:browserprint` if `browserprint-client/dist/` is missing): [test/quickstart-browserprint.html](test/quickstart-browserprint.html) → `http://127.0.0.1:8080/test/quickstart-browserprint.html`
 
-4. Approve `http://127.0.0.1:8080` under **Allowed websites**, then send again.
+4. Send a test job from the example page. Approve `http://127.0.0.1:8080` under **Websites → Pending**, then try again.
 
 ## Quick start (simple API)
 
@@ -61,9 +61,21 @@ If `printer` is omitted/empty, the **default printer** selected in Settings is u
 
 Only printers saved in Settings are listed or printed. A search result is not visible to clients until it is saved.
 
-Approve each HTTP or HTTPS origin under **Allowed websites**. Use the scheme, host and optional port, for example `https://app.example:8443`. Paths and trailing slashes are invalid. The app ignores invalid entries in older local settings at startup and rejects imports containing invalid website entries before replacing any settings.
+With the local server running, open `http://127.0.0.1:8080/test/index.html` for an interactive test.
 
-Requests with a malformed, repeated or `null` origin are rejected even when local scripts are enabled. A browser request that omits `Origin` is rejected. Clients that send neither `Origin` nor browser `Sec-Fetch-*` headers (for example curl) are blocked unless **Allow local scripts** is enabled in Settings. The app retains up to 128 denied websites, dropping the oldest denial when the list is full. The origin gate applies to all HTTP endpoints, including `/config`.
+## Website access and local data
+
+An approved website can list all saved printers and send raw commands to them. In Compatible mode it can also read printer replies and use `sendUrl`. Approve only sites you trust with these operations. The origin check relies on browser headers. Local programs can supply their own headers, so it cannot authenticate them.
+
+Approve each HTTP or HTTPS origin under **Websites → Pending**. Use the scheme, host and optional port, for example `https://app.example:8443`. Paths and trailing slashes are invalid. The app ignores invalid entries in older local settings at startup and rejects imports containing invalid website entries before replacing any settings.
+
+Requests with a malformed, repeated or `null` origin are rejected even when local scripts are enabled. Requests without `Origin` are blocked by default. **Allow local scripts** permits them only when `Sec-Fetch-Site`, `Sec-Fetch-Mode` and `Sec-Fetch-Dest` are also absent, as with a typical curl request. The app retains up to 128 denied websites, dropping the oldest denial when the list is full. The removed site can request approval again and remains blocked until approved. The origin gate applies to all HTTP endpoints, including `/config`.
+
+Import replaces saved printers and website permissions, including approvals. Import only trusted files. Imported virtual printers have their capture paths cleared. A configured capture file receives raw job data in append mode and remains on disk when the log is cleared.
+
+**Capture recent print requests** keeps up to 50 jobs in memory for inspection and resending. Virtual printers always log jobs. Label data can contain personal information, so clear recent prints after troubleshooting and restrict access to capture files.
+
+### HTTP limits
 
 `sendUrl` loads `http://` resources. Loopback, link-local, and multicast addresses are rejected. Private LAN addresses are allowed. The 10-second fetch limit includes waiting for a download slot, DNS resolution and the HTTP transfer.
 
@@ -72,8 +84,6 @@ HTTP printer operations share four slots with status and printer information che
 BrowserPrint reads stop after 2 seconds or 64 KiB per reply, whichever comes first. Before a new query, the app allows up to 100 ms and 64 KiB to discard stale data.
 
 For valid website origins, CORS responses include the origin in `Access-Control-Allow-Origin` and set `Vary: Origin`, including on permission denials. Preflight requests do not queue approval prompts.
-
-With the local server running, open `http://127.0.0.1:8080/test/index.html` for an interactive test.
 
 ## Compatible mode (Zebra Browser Print API)
 
@@ -118,7 +128,7 @@ Disable Compatible mode in Settings if you only want the simple `/` API.
 4. Optionally add a **network** printer manually (name, IP, print port). USB printers come from Search.
 5. Adjust HTTP port if needed and **Save & apply** (bind address is fixed to `127.0.0.1`).
 6. Keep **Compatible mode** on for BrowserPrint.js clients.
-7. Optional: enable **Launch at login**.
+7. New release installations enable **Launch at login** by default. Turn it off under **Startup** if you prefer to start the app manually. Development builds skip autostart registration.
 
 ### USB printers (macOS, Linux & Windows)
 
@@ -180,9 +190,11 @@ Field names and types are described in [docs/config.schema.json](docs/config.sch
 
 ## Develop
 
+The [settings window capability](src-tauri/capabilities/default.json) grants event listening and cleanup for focus changes, pending websites and updates. Its URL opener accepts HTTP links for printer configuration pages. Rust manages window visibility, the tray, notifications, autostart and release links. See [Tauri capabilities](https://v2.tauri.app/security/capabilities/).
+
 ### macOS
 
-Prerequisites: Node.js 20+, Rust (stable), Xcode command line tools.
+Prerequisites: Node.js `^20.19.0 || >=22.12.0`, Rust (stable), Xcode command line tools.
 
 ```bash
 npm install
@@ -191,7 +203,7 @@ npm run tauri dev
 
 ### Linux (Pop!_OS / Ubuntu 24.04+)
 
-Prerequisites: Node.js 20+, Rust (stable), and:
+Prerequisites: Node.js `^20.19.0 || >=22.12.0`, Rust (stable), and:
 
 ```bash
 sudo apt-get update
@@ -213,7 +225,7 @@ npm run tauri dev
 
 ### Windows
 
-Prerequisites: Node.js 20+, Rust (stable, MSVC toolchain), Visual Studio Build Tools (C++ workload) and WebView2 (included in Windows 11).
+Prerequisites: Node.js `^20.19.0 || >=22.12.0`, Rust (stable, MSVC toolchain), Visual Studio Build Tools (C++ workload) and WebView2 (included in Windows 11).
 
 ```powershell
 npm install
@@ -301,7 +313,7 @@ Artifact: `src-tauri/target/release/bundle/nsis/RawLabelPrint_*-setup.exe` (per-
 
 | Path | Role |
 |---|---|
-| `ui/` | Settings UI (Vite + vanilla JS) |
+| `ui/` | Settings UI (Vite + TypeScript) |
 | `src-tauri/` | Rust: tray, HTTP API, UDP/USB discovery, TCP/USB print |
 | `src-tauri/udev/` | Linux udev rule for Zebra USB (packaged in `.deb`) |
 | `browserprint-client/` | Drop-in JS client replacing BrowserPrint-3.1.250 + BrowserPrint-Zebra-1.1.250 |

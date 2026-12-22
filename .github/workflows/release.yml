@@ -9,7 +9,20 @@ permissions:
   contents: write
 
 jobs:
+  check-version:
+    name: Verify release tag and project versions
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: npm run version:check -- --tag "$GITHUB_REF_NAME"
+
   linux-deb:
+    needs: check-version
     name: Build .deb
     runs-on: ubuntu-24.04
     steps:
@@ -54,6 +67,7 @@ jobs:
           if-no-files-found: error
 
   linux-appimage:
+    needs: check-version
     name: Build AppImage
     runs-on: ubuntu-24.04
     steps:
@@ -114,6 +128,7 @@ jobs:
           if-no-files-found: error
 
   windows-nsis:
+    needs: check-version
     name: Build Windows installer
     runs-on: windows-latest
     steps:
@@ -151,6 +166,7 @@ jobs:
           if-no-files-found: error
 
   macos-arm64:
+    needs: check-version
     name: Build macOS app and DMG (Apple Silicon)
     runs-on: macos-latest
     steps:

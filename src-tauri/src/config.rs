@@ -1196,12 +1196,20 @@ mod tests {
     }
 
     #[test]
-    fn config_schema_example_deserializes() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/config.schema.json");
-        let text = fs::read_to_string(&path).unwrap();
-        let schema: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let example = schema["examples"][0].clone();
-        let config: AppConfig = serde_json::from_value(example).unwrap();
+    fn schema_examples_match_serialized_settings() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../docs/config.schema.json")).unwrap();
+        let examples = &schema["examples"];
+        // The example shows a development build.
+        let empty = AppConfig {
+            launch_at_login: false,
+            ..AppConfig::default()
+        };
+        assert_eq!(serde_json::to_value(empty).unwrap(), examples[0]);
+
+        let config: AppConfig = serde_json::from_value(examples[1].clone()).unwrap();
+        assert!(config.default_printer.is_some());
+        assert_eq!(serde_json::to_value(&config).unwrap(), examples[1]);
         assert_eq!(config.port, 9100);
         assert!(!config.allow_local_scripts);
         assert!(

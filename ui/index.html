@@ -118,10 +118,10 @@
             <details class="hint-details">
               <summary>More about website access</summary>
               <p class="hint">
-                Browser requests without an <code>Origin</code> header are rejected. When local
-                scripts are off, only approved websites may use the API. When on, clients that send
-                neither <code>Origin</code> nor browser fetch metadata (for example curl) can print
-                without website approval. Denied websites stay denied until removed.
+                Approve only websites you trust with all saved printers. Local programs can set
+                their own <code>Origin</code> header. Enabling local scripts also allows requests
+                without an origin or browser fetch metadata. After 128 denials, a new denial
+                removes the oldest entry. That website still needs approval.
               </p>
             </details>
             <div id="originPendingList" class="origin-list"></div>
