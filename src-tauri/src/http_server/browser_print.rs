@@ -154,6 +154,46 @@ async fn printer_session(
     }
 }
 
+/// Sends a BrowserPrint job through the origin's session and records it.
+/// `/write` and `/convert` (`action=print`) answer the same way.
+async fn write_through_session(
+    state: &HttpSharedState,
+    origin: &str,
+    route: &str,
+    printer: &crate::config::PrinterInfo,
+    data: Bytes,
+) -> Response {
+    let permit = match state.device_io.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many print operations");
+        }
+    };
+    let session = match printer_session(state, origin, printer).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let data_for_write = data.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        session.write(&data_for_write)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    state
+        .record_print(route, printer, &data, result.clone())
+        .await;
+    match result {
+        Ok(()) => json_ok("{}".into()),
+        Err(e) => json_err_code(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            PRINTER_UNREACHABLE,
+            public_print_error(&e),
+        ),
+    }
+}
+
 pub(crate) async fn handle_write(
     State(state): State<HttpSharedState>,
     Extension(SessionOrigin(origin)): Extension<SessionOrigin>,
@@ -184,43 +224,7 @@ pub(crate) async fn handle_write(
         return json_err(StatusCode::BAD_REQUEST, "No data or url provided");
     };
 
-    let permit = match state.device_io.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many print operations");
-        }
-    };
-    let session = match printer_session(&state, &origin, &printer).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let data = Bytes::from(data);
-    let data_for_write = data.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        session.write(&data_for_write)
-    })
-    .await;
-
-    let mapped = match &result {
-        Ok(inner) => inner.clone(),
-        Err(e) => Err(e.to_string()),
-    };
-    state.record_print("/write", &printer, &data, mapped).await;
-
-    match result {
-        Ok(Ok(())) => json_ok("{}".into()),
-        Ok(Err(e)) => json_err_code(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            PRINTER_UNREACHABLE,
-            public_print_error(&e),
-        ),
-        Err(e) => json_err_code(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            PRINTER_UNREACHABLE,
-            public_print_error(&e.to_string()),
-        ),
-    }
+    write_through_session(&state, &origin, "/write", &printer, Bytes::from(data)).await
 }
 
 pub(crate) async fn handle_convert(
@@ -289,39 +293,9 @@ async fn handle_convert_inner(
         let printer = resolve_by_device_ref(state, &device)
             .await
             .ok_or_else(|| "Device not found".to_string())?;
-        let permit = match state.device_io.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Ok(json_err(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Too many print operations",
-                ));
-            }
-        };
-        let session = match printer_session(state, &origin, &printer).await {
-            Ok(session) => session,
-            Err(response) => return Ok(response),
-        };
-        let blob = Bytes::from(blob);
-        let blob_for_write = blob.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            session.write(&blob_for_write)
-        })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
-        state
-            .record_print("/convert", &printer, &blob, result.clone())
-            .await;
-        if let Err(err) = result {
-            return Ok(json_err_code(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                PRINTER_UNREACHABLE,
-                public_print_error(&err),
-            ));
-        }
-        return Ok(json_ok("{}".into()));
+        return Ok(
+            write_through_session(state, &origin, "/convert", &printer, Bytes::from(blob)).await,
+        );
     }
 
     if looks_raw {
@@ -911,5 +885,86 @@ Content-Disposition: form-data; name=\"blob\"\r\n\r\n\
             "Website not approved for printing (https://new.example). Open RawLabelPrint Settings to allow it, then try again."
         );
         assert_eq!(body["code"], "ORIGIN_DENIED");
+    }
+
+    const APPROVED: &str = "https://app.example";
+
+    async fn approved_state(printer: crate::config::PrinterInfo) -> HttpSharedState {
+        let state = state_with_printer(printer, true).await;
+        state.config.write().await.allow_origin(APPROVED);
+        state
+    }
+
+    async fn convert_print_request(state: &HttpSharedState, zpl: &str) -> Response {
+        let boundary = "----TestBoundary";
+        let body = format!(
+            "--{boundary}\r\n\
+Content-Disposition: form-data; name=\"json\"\r\n\r\n\
+{{\"device\":{{\"uid\":\"SERIAL1\"}},\"options\":{{\"action\":\"print\"}}}}\r\n\
+--{boundary}\r\n\
+Content-Disposition: form-data; name=\"blob\"\r\n\r\n\
+{zpl}\r\n\
+--{boundary}--\r\n"
+        );
+        build_test_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/convert")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .header(header::ORIGIN, APPROVED)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn write_and_convert_report_exhausted_device_capacity_alike() {
+        let state = approved_state(lan_printer("127.0.0.1", 9)).await;
+        let _held = state
+            .device_io
+            .clone()
+            .acquire_many_owned(crate::http_server::MAX_CONCURRENT_DEVICE_IO as u32)
+            .await
+            .unwrap();
+
+        for response in [
+            device_request(&state, APPROVED, Some("^XA^XZ")).await,
+            convert_print_request(&state, "^XA^XZ").await,
+        ] {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let body = body_json(response).await;
+            assert_eq!(body["error"], "Too many print operations");
+            assert!(body.get("code").is_none());
+        }
+        assert!(state.print_log.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_and_convert_report_unreachable_printers_alike() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let state = approved_state(lan_printer("127.0.0.1", port)).await;
+
+        let write = device_request(&state, APPROVED, Some("^XA^FDw^FS^XZ")).await;
+        let convert = convert_print_request(&state, "^XA^FDc^FS^XZ").await;
+        assert_eq!(write.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(convert.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let write = body_json(write).await;
+        let convert = body_json(convert).await;
+        assert_eq!(write["code"], "PRINTER_UNREACHABLE");
+        assert_eq!(write, convert);
+
+        let entries = state.print_log.list();
+        let routes: Vec<_> = entries.iter().map(|e| e.route.as_str()).collect();
+        assert_eq!(routes, ["/convert", "/write"]);
+        assert!(entries.iter().all(|e| !e.ok && e.error.is_some()));
     }
 }
