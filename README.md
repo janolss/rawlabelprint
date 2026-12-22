@@ -313,8 +313,12 @@ Artifact: `src-tauri/target/release/bundle/nsis/RawLabelPrint_*-setup.exe` (per-
 
 | Path | Role |
 |---|---|
-| `ui/` | Settings UI (Vite + TypeScript) |
+| `ui/` | Settings UI (Vite + TypeScript). `main.ts` wires one module per pane; `tauri-api.ts` wraps the Tauri commands |
 | `src-tauri/` | Rust: tray, HTTP API, UDP/USB discovery, TCP/USB print |
+| `src-tauri/src/commands/` | Tauri commands for settings, printers, websites, print log and updates |
+| `src-tauri/src/config/` | Configuration model, website permissions, saved printers, validation, storage and import |
+| `src-tauri/src/http_server/` | Local HTTP API: simple API, BrowserPrint routes, origin checks, URL fetches |
+| `src-tauri/src/print/` | Printer transport, replies, BrowserPrint sessions, status, printer info and virtual printers |
 | `src-tauri/udev/` | Linux udev rule for Zebra USB (packaged in `.deb`) |
 | `browserprint-client/` | Drop-in JS client replacing BrowserPrint-3.1.250 + BrowserPrint-Zebra-1.1.250 |
 | `test/` | Browser API smoke-test pages |
