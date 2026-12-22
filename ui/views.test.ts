@@ -324,6 +324,21 @@ test("buildOverviewHtml version row states", () => {
   assert.match(ready, /data-overview-action="install-update"/);
   assert.doesNotMatch(ready, /open-release/);
 
+  const retry = buildOverviewHtml({
+    ...base,
+    update: {
+      current: "0.4.0",
+      latest: "0.5.0",
+      available: true,
+      readyToInstall: true,
+      installError: "<permission denied>",
+    },
+  });
+  assert.match(retry, /Install failed/);
+  assert.match(retry, /&lt;permission denied&gt;/);
+  assert.match(retry, /data-overview-action="install-update">Retry and restart/);
+  assert.doesNotMatch(retry, /ready to install|open-release/);
+
   const checking = buildOverviewHtml({ ...base, update: null, updateChecking: true });
   assert.match(checking, /Checking…/);
   assert.match(checking, /check-update" disabled/);

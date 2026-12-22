@@ -26,6 +26,8 @@ function updateRowHtml(update: UpdateStatus | null | undefined, checking: boolea
   let badge = "";
   if (checking) {
     badge = ' <span class="badge neutral">Checking…</span>';
+  } else if (update?.readyToInstall && update.installError) {
+    badge = ` <span class="badge neutral" title="${escapeHtml(update.installError)}">Install failed</span>`;
   } else if (update?.readyToInstall && update.latest) {
     badge = ` <span class="badge ok">${escapeHtml(update.latest)} ready to install</span>`;
   } else if (update?.available && update.latest) {
@@ -36,7 +38,7 @@ function updateRowHtml(update: UpdateStatus | null | undefined, checking: boolea
     badge = ' <span class="badge neutral">Up to date</span>';
   }
   const action = update?.readyToInstall
-    ? `<button type="button" class="linkish" data-overview-action="install-update">Restart to update</button>`
+    ? `<button type="button" class="linkish" data-overview-action="install-update">${update.installError ? "Retry and restart" : "Restart to update"}</button>`
     : update?.available
     ? `<button type="button" class="linkish" data-overview-action="open-release">Download</button>`
     : `<button type="button" class="linkish" data-overview-action="check-update"${

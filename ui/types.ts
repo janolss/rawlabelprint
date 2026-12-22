@@ -74,7 +74,8 @@ export interface UpdateStatus {
   available: boolean;
   checkedAtMs?: number | null;
   error?: string | null;
-  /** Windows only: installer downloaded and verified, waiting for restart. */
+  installError?: string | null;
+  /** Installer downloaded and verified, waiting for restart. */
   readyToInstall?: boolean;
 }
 
