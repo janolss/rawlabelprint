@@ -242,5 +242,5 @@ jobs:
       - name: Verify app architecture and signature
         run: |
           app=src-tauri/target/release/bundle/macos/RawLabelPrint.app
-          lipo -verify_arch arm64 "$app/Contents/MacOS/rawlabelprint"
+          lipo "$app/Contents/MacOS/rawlabelprint" -verify_arch arm64
           codesign --verify --strict "$app"
